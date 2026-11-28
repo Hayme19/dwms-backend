@@ -20,27 +20,26 @@ const getCustomerDashboard = async (req, res) => {
     ]);
     const totalWithdraw = completedWithdrawalResult[0]?.total || 0;
 
-    // ── Daily withdrawal limit (20% of approved deposits) ───────────────────
-    const dailyLimit = totalDeposit * 0.20;
+    // ── Remaining deposit = approved − completed ─────────────────────────────
+    const remainingDeposit = Math.max(0, totalDeposit - totalWithdraw);
 
-    // ── Requested / withdrawn today (Pending + Approved + Completed) ────────
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
-    const endOfDay = new Date();
-    endOfDay.setHours(23, 59, 59, 999);
+    // ── Max withdrawal = 20% of remaining deposit ────────────────────────────
+    const maxWithdrawal = remainingDeposit * 0.20;
 
-    const withdrawnTodayResult = await Withdrawal.aggregate([
-      {
-        $match: {
-          userId,
-          status: { $in: ['Pending', 'Approved', 'Completed'] },
-          createdAt: { $gte: startOfDay, $lte: endOfDay }
-        }
-      },
+    // ── Reserved = Pending + Approved (not yet Completed) ───────────────────
+    const reservedResult = await Withdrawal.aggregate([
+      { $match: { userId, status: { $in: ['Pending', 'Approved'] } } },
       { $group: { _id: null, total: { $sum: '$amount' } } }
     ]);
-    const withdrawnToday = withdrawnTodayResult[0]?.total || 0;
-    const remaining      = Math.max(0, dailyLimit - withdrawnToday);
+    const reservedAmount = reservedResult[0]?.total || 0;
+
+    // ── Available right now ──────────────────────────────────────────────────
+    const availableNow = Math.max(0, maxWithdrawal - reservedAmount);
+
+    // Keep old keys for backward compat
+    const dailyLimit     = maxWithdrawal;
+    const withdrawnToday = reservedAmount;
+    const remaining      = availableNow;
 
     // ── Pending counts ───────────────────────────────────────────────────────
     const pendingDeposits    = await Deposit.countDocuments({ userId, status: 'Pending' });
@@ -58,18 +57,22 @@ const getCustomerDashboard = async (req, res) => {
     res.json({
       success: true,
       summary: {
-        // Customer dashboard values
-        totalDeposit,          // Sum of all APPROVED deposits (never decreases)
-        totalWithdraw,         // Sum of all COMPLETED withdrawals only
-        // Daily limit info
+        // Customer totals
+        totalDeposit,          // SUM of Approved deposits (never decreases)
+        totalWithdraw,         // SUM of Completed withdrawals only
+        // Remaining & withdrawal limit
+        remainingDeposit,      // totalDeposit − totalWithdraw
+        maxWithdrawal,         // remainingDeposit × 20%
+        reservedAmount,        // Pending + Approved (not yet completed)
+        availableNow,          // maxWithdrawal − reservedAmount
+        // Keep backward compat keys
         dailyLimit,
         withdrawnToday,
         remaining,
+        totalApproved: totalDeposit,
         // Pending counts
         pendingDeposits,
-        pendingWithdrawals,
-        // Keep backward compat key
-        totalApproved: totalDeposit
+        pendingWithdrawals
       },
       recentTransactions
     });
