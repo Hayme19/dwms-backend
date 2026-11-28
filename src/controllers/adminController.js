@@ -110,7 +110,7 @@ const getCustomers = async (req, res) => {
 
       // Total COMPLETED withdrawals only
       const withdrawalResult = await Withdrawal.aggregate([
-        { $match: { userId: c._id, status: 'Completed' } },
+        { $match: { userId: c._id, status: { $in: ['Approved', 'Completed'] } } },
         { $group: { _id: null, total: { $sum: '$amount' } } }
       ]);
       const totalCompletedWithdrawals = withdrawalResult[0]?.total || 0;
