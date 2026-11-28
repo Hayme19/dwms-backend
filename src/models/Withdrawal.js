@@ -14,12 +14,27 @@ const withdrawalSchema = new mongoose.Schema({
   paymentMethod: {
     type: String,
     enum: ['Telebirr', 'CBE'],
-    required: [true, 'Payment method is required']
+    default: 'CBE'
   },
+  // CBE account details (customer's own account)
+  bankName: {
+    type: String,
+    default: 'Commercial Bank of Ethiopia (CBE)'
+  },
+  cbeAccountNumber: {
+    type: String,
+    required: [true, 'CBE account number is required'],
+    trim: true
+  },
+  cbeAccountHolder: {
+    type: String,
+    required: [true, 'CBE account holder name is required'],
+    trim: true
+  },
+  // Keep accountDetails for backward compatibility
   accountDetails: {
     type: String,
-    required: [true, 'Account details are required'],
-    trim: true
+    default: ''
   },
   status: {
     type: String,
@@ -27,6 +42,14 @@ const withdrawalSchema = new mongoose.Schema({
     default: 'Pending'
   },
   adminNotes: {
+    type: String,
+    default: ''
+  },
+  rejectionReason: {
+    type: String,
+    default: ''
+  },
+  transactionReference: {
     type: String,
     default: ''
   },
@@ -39,6 +62,14 @@ const withdrawalSchema = new mongoose.Schema({
     type: Date,
     default: null
   },
+  approvedAt: {
+    type: Date,
+    default: null
+  },
+  completedAt: {
+    type: Date,
+    default: null
+  },
   processedAt: {
     type: Date,
     default: null
@@ -47,7 +78,6 @@ const withdrawalSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Index for faster queries
 withdrawalSchema.index({ userId: 1, status: 1 });
 withdrawalSchema.index({ createdAt: -1 });
 

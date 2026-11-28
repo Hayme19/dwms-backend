@@ -2,7 +2,7 @@ const Withdrawal = require('../models/Withdrawal');
 const Deposit = require('../models/Deposit');
 const AuditLog = require('../models/AuditLog');
 
-// Helper: get daily withdrawal info for a user
+// ─── Helper: get daily withdrawal info ───────────────────────────────────────
 const getDailyWithdrawalInfo = async (userId) => {
   // Total approved deposits
   const depositResult = await Deposit.aggregate([
@@ -12,17 +12,19 @@ const getDailyWithdrawalInfo = async (userId) => {
   const totalApproved = depositResult[0]?.total || 0;
   const dailyLimit = totalApproved * 0.20;
 
-  // Withdrawn today (Approved or Completed)
+  // Start and end of today (UTC)
   const startOfDay = new Date();
   startOfDay.setHours(0, 0, 0, 0);
   const endOfDay = new Date();
   endOfDay.setHours(23, 59, 59, 999);
 
+  // Count Pending + Approved + Completed withdrawals today
+  // (Pending is included to reserve the amount and prevent over-requesting)
   const withdrawnResult = await Withdrawal.aggregate([
     {
       $match: {
         userId,
-        status: { $in: ['Approved', 'Completed'] },
+        status: { $in: ['Pending', 'Approved', 'Completed'] },
         createdAt: { $gte: startOfDay, $lte: endOfDay }
       }
     },
@@ -34,7 +36,7 @@ const getDailyWithdrawalInfo = async (userId) => {
   return { totalApproved, dailyLimit, withdrawnToday, remaining };
 };
 
-// @GET /api/withdrawals/limit — customer checks daily limit
+// ─── GET /api/withdrawals/limit ───────────────────────────────────────────────
 const getDailyLimit = async (req, res) => {
   try {
     const info = await getDailyWithdrawalInfo(req.user._id);
@@ -44,29 +46,42 @@ const getDailyLimit = async (req, res) => {
   }
 };
 
-// @POST /api/withdrawals — customer submits withdrawal
+// ─── POST /api/withdrawals ────────────────────────────────────────────────────
 const createWithdrawal = async (req, res) => {
   try {
-    const { amount, paymentMethod, accountDetails } = req.body;
+    const { amount, cbeAccountNumber, cbeAccountHolder } = req.body;
 
-    if (!amount || !paymentMethod || !accountDetails) {
-      return res.status(400).json({ success: false, message: 'All fields are required.' });
+    // Validate required fields
+    if (!amount) {
+      return res.status(400).json({ success: false, message: 'Withdrawal amount is required.' });
+    }
+    if (!cbeAccountNumber || !cbeAccountNumber.trim()) {
+      return res.status(400).json({ success: false, message: 'CBE account number is required.' });
+    }
+    if (!cbeAccountHolder || !cbeAccountHolder.trim()) {
+      return res.status(400).json({ success: false, message: 'CBE account holder name is required.' });
     }
 
     const requestedAmount = parseFloat(amount);
-    if (requestedAmount <= 0) {
+    if (isNaN(requestedAmount) || requestedAmount <= 0) {
       return res.status(400).json({ success: false, message: 'Amount must be greater than 0.' });
     }
 
-    if (!['Telebirr', 'CBE'].includes(paymentMethod)) {
-      return res.status(400).json({ success: false, message: 'Invalid payment method.' });
-    }
-
-    // Check daily limit
+    // Backend daily limit check
     const { remaining, dailyLimit, totalApproved } = await getDailyWithdrawalInfo(req.user._id);
 
     if (totalApproved === 0) {
-      return res.status(400).json({ success: false, message: 'You have no approved deposits. Please deposit funds first.' });
+      return res.status(400).json({
+        success: false,
+        message: 'You have no approved deposits. Please deposit funds first and wait for admin approval.'
+      });
+    }
+
+    if (dailyLimit === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Your daily withdrawal limit is ETB 0. Please contact support.'
+      });
     }
 
     if (requestedAmount > remaining) {
@@ -76,25 +91,33 @@ const createWithdrawal = async (req, res) => {
       });
     }
 
+    // Create withdrawal record
     const withdrawal = await Withdrawal.create({
-      userId: req.user._id,
-      amount: requestedAmount,
-      paymentMethod,
-      accountDetails,
-      status: 'Pending'
+      userId:           req.user._id,
+      amount:           requestedAmount,
+      paymentMethod:    'CBE',
+      bankName:         'Commercial Bank of Ethiopia (CBE)',
+      cbeAccountNumber: cbeAccountNumber.trim(),
+      cbeAccountHolder: cbeAccountHolder.trim(),
+      accountDetails:   `CBE | ${cbeAccountNumber.trim()} | ${cbeAccountHolder.trim()}`,
+      status:           'Pending'
     });
+
+    // Populate userId for response
+    await withdrawal.populate('userId', 'fullName phoneNumber');
 
     res.status(201).json({
       success: true,
-      message: 'Withdrawal request submitted. Awaiting admin approval.',
+      message: 'Withdrawal request submitted successfully. Awaiting admin approval.',
       withdrawal
     });
   } catch (err) {
+    console.error('createWithdrawal error:', err);
     res.status(500).json({ success: false, message: err.message });
   }
 };
 
-// @GET /api/withdrawals/my — customer views own withdrawals
+// ─── GET /api/withdrawals/my ──────────────────────────────────────────────────
 const getMyWithdrawals = async (req, res) => {
   try {
     const { status } = req.query;
@@ -108,7 +131,7 @@ const getMyWithdrawals = async (req, res) => {
   }
 };
 
-// @GET /api/withdrawals — admin views all withdrawals
+// ─── GET /api/withdrawals (admin) ─────────────────────────────────────────────
 const getAllWithdrawals = async (req, res) => {
   try {
     const { status } = req.query;
@@ -126,86 +149,96 @@ const getAllWithdrawals = async (req, res) => {
   }
 };
 
-// @PATCH /api/withdrawals/:id/review — admin approves or rejects
+// ─── PATCH /api/withdrawals/:id/review (admin approve/reject) ────────────────
 const reviewWithdrawal = async (req, res) => {
   try {
-    const { action, adminNotes } = req.body;
+    const { action, adminNotes, rejectionReason } = req.body;
+
+    if (!['approve', 'reject'].includes(action)) {
+      return res.status(400).json({ success: false, message: 'Invalid action. Use approve or reject.' });
+    }
+
     const withdrawal = await Withdrawal.findById(req.params.id).populate('userId', 'fullName phoneNumber');
 
     if (!withdrawal) {
       return res.status(404).json({ success: false, message: 'Withdrawal not found.' });
     }
-
     if (withdrawal.status !== 'Pending') {
       return res.status(400).json({ success: false, message: 'This withdrawal has already been processed.' });
     }
 
-    if (!['approve', 'reject'].includes(action)) {
-      return res.status(400).json({ success: false, message: 'Invalid action.' });
-    }
-
-    // Verify 20% daily limit compliance when approving
-    if (action === 'approve') {
-      const info = await getDailyWithdrawalInfo(withdrawal.userId._id);
-      if (withdrawal.amount > info.dailyLimit) {
-        return res.status(400).json({
-          success: false,
-          message: `This withdrawal exceeds the customer's daily 20% limit of ETB ${info.dailyLimit.toFixed(2)}.`
-        });
-      }
-    }
-
     const newStatus = action === 'approve' ? 'Approved' : 'Rejected';
 
-    withdrawal.status = newStatus;
-    withdrawal.adminNotes = adminNotes || '';
-    withdrawal.reviewedBy = req.user._id;
-    withdrawal.reviewedAt = new Date();
-    if (action === 'approve') withdrawal.processedAt = new Date();
+    withdrawal.status       = newStatus;
+    withdrawal.adminNotes   = adminNotes || '';
+    withdrawal.reviewedBy   = req.user._id;
+    withdrawal.reviewedAt   = new Date();
+
+    if (action === 'approve') {
+      withdrawal.approvedAt = new Date();
+    }
+    if (action === 'reject') {
+      withdrawal.rejectionReason = rejectionReason || adminNotes || '';
+    }
+
     await withdrawal.save();
 
     await AuditLog.create({
-      adminId: req.user._id,
-      action: `${action}_withdrawal`,
+      adminId:    req.user._id,
+      action:     `${action}_withdrawal`,
       targetType: 'withdrawal',
-      targetId: withdrawal._id,
-      details: `Withdrawal #${withdrawal._id} ${newStatus} by admin ${req.user.fullName}`
+      targetId:   withdrawal._id,
+      details:    `Withdrawal #${withdrawal._id} ${newStatus} by admin ${req.user.fullName}`
     });
 
     res.json({ success: true, message: `Withdrawal ${newStatus} successfully.`, withdrawal });
   } catch (err) {
+    console.error('reviewWithdrawal error:', err);
     res.status(500).json({ success: false, message: err.message });
   }
 };
 
-// @PATCH /api/withdrawals/:id/complete — admin marks withdrawal as completed
+// ─── PATCH /api/withdrawals/:id/complete (admin mark completed) ───────────────
 const completeWithdrawal = async (req, res) => {
   try {
-    const withdrawal = await Withdrawal.findById(req.params.id);
+    const { transactionReference, adminNotes } = req.body;
 
+    const withdrawal = await Withdrawal.findById(req.params.id);
     if (!withdrawal) {
       return res.status(404).json({ success: false, message: 'Withdrawal not found.' });
     }
-
     if (withdrawal.status !== 'Approved') {
       return res.status(400).json({ success: false, message: 'Only approved withdrawals can be marked as completed.' });
     }
 
-    withdrawal.status = 'Completed';
+    withdrawal.status               = 'Completed';
+    withdrawal.completedAt          = new Date();
+    withdrawal.processedAt          = new Date();
+    withdrawal.transactionReference = transactionReference || '';
+    withdrawal.adminNotes           = adminNotes || withdrawal.adminNotes;
+
     await withdrawal.save();
 
     await AuditLog.create({
-      adminId: req.user._id,
-      action: 'complete_withdrawal',
+      adminId:    req.user._id,
+      action:     'complete_withdrawal',
       targetType: 'withdrawal',
-      targetId: withdrawal._id,
-      details: `Withdrawal #${withdrawal._id} marked as Completed`
+      targetId:   withdrawal._id,
+      details:    `Withdrawal #${withdrawal._id} marked Completed. Ref: ${transactionReference || 'N/A'}`
     });
 
     res.json({ success: true, message: 'Withdrawal marked as completed.', withdrawal });
   } catch (err) {
+    console.error('completeWithdrawal error:', err);
     res.status(500).json({ success: false, message: err.message });
   }
 };
 
-module.exports = { getDailyLimit, createWithdrawal, getMyWithdrawals, getAllWithdrawals, reviewWithdrawal, completeWithdrawal };
+module.exports = {
+  getDailyLimit,
+  createWithdrawal,
+  getMyWithdrawals,
+  getAllWithdrawals,
+  reviewWithdrawal,
+  completeWithdrawal
+};
