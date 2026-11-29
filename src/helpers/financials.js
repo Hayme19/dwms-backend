@@ -1,28 +1,62 @@
 /**
- * financials.js
- * Single source of truth for all financial calculations in DWMS.
+ * financials.js — Single source of truth for all DWMS financial calculations.
  *
- * FORMULAS
- * ─────────
- *  totalApprovedDeposit  = SUM(deposits WHERE status='Approved')
- *  totalWithdraw         = SUM(withdrawals WHERE status='Completed')
- *  remainingDeposit      = totalApprovedDeposit - totalWithdraw          (never < 0)
- *  availableWithdrawal   = remainingDeposit × 20%
+ * NEW FORMULA (as required):
+ * ──────────────────────────
  *
- * WITHDRAWAL VALIDATION
- * ──────────────────────
- *  reservedAmount        = SUM(withdrawals WHERE status IN ['Pending','Approved'])
- *                          (not-yet-completed requests lock part of the limit)
- *  allowedNow            = availableWithdrawal - reservedAmount          (never < 0)
+ *   totalApprovedDeposit  = SUM(deposits WHERE status = 'Approved')
+ *   totalWithdraw         = SUM(withdrawals WHERE status = 'Completed')
  *
- * Total Approved Deposit NEVER decreases when a withdrawal happens.
- * Only Completed withdrawals count toward totalWithdraw.
+ *   Relationship between Remaining and Available:
+ *     Remaining Deposit   = Total Approved Deposit  -  Available Withdrawal
+ *     Available Withdrawal = Remaining Deposit × 20%
+ *
+ *   Solving algebraically:
+ *     Let R = Remaining Deposit
+ *     Let A = Available Withdrawal = R × 0.20
+ *     Let T = totalApprovedDeposit
+ *
+ *     R = T - A  =  T - R × 0.20
+ *     R + R × 0.20  =  T
+ *     R × 1.20  =  T
+ *     R  =  T ÷ 1.20
+ *     A  =  T  -  R  =  T - (T ÷ 1.20)
+ *
+ *   This formula recalculates EVERY time a withdrawal is made —
+ *   the new totalApprovedDeposit = original approved - completed withdrawals,
+ *   so both Remaining and Available update automatically.
+ *
+ * Rules:
+ *   - Total Approved Deposit NEVER decreases due to a withdrawal.
+ *   - Total Withdraw = only Completed withdrawals.
+ *   - Remaining and Available are ALWAYS recalculated from live DB values.
+ *   - No hardcoded values, no reserved amounts.
  */
 
 const Deposit    = require('../models/Deposit');
 const Withdrawal = require('../models/Withdrawal');
 
-// ── Per-customer summary ──────────────────────────────────────────────────────
+// ── Core formula ──────────────────────────────────────────────────────────────
+function calcFinancials(totalApprovedDeposit, totalWithdraw) {
+  // Net base = approved deposits minus already-completed withdrawals
+  const netBase = Math.max(0, totalApprovedDeposit - totalWithdraw);
+
+  // Remaining Deposit  = netBase ÷ 1.20
+  const remainingDeposit = netBase / 1.20;
+
+  // Available Withdrawal = netBase - remainingDeposit = netBase × (1 - 1/1.20)
+  const availableWithdrawal = netBase - remainingDeposit;
+  // Equivalent: availableWithdrawal = netBase / 6  (since 1 - 1/1.2 = 1/6)
+
+  return {
+    totalApprovedDeposit,          // Card 1 — never decreases
+    totalWithdraw,                 // Card 2 — completed withdrawals only
+    remainingDeposit:   Math.round(remainingDeposit   * 100) / 100,
+    availableWithdrawal: Math.round(availableWithdrawal * 100) / 100
+  };
+}
+
+// ── Per-customer financials ───────────────────────────────────────────────────
 async function getCustomerFinancials(userId) {
   const [depRow] = await Deposit.aggregate([
     { $match: { userId, status: 'Approved' } },
@@ -36,23 +70,10 @@ async function getCustomerFinancials(userId) {
   ]);
   const totalWithdraw = witRow?.total || 0;
 
-  const remainingDeposit    = Math.max(0, totalApprovedDeposit - totalWithdraw);
-  const availableWithdrawal = remainingDeposit * 0.20;
-
-  const reservedAmount = 0;  // reserved logic removed — not used
-  const allowedNow     = availableWithdrawal; // always equal to availableWithdrawal
-
-  return {
-    totalApprovedDeposit,  // Card 1
-    totalWithdraw,         // Card 2
-    remainingDeposit,      // Card 3
-    availableWithdrawal,   // Card 4
-    reservedAmount,
-    allowedNow
-  };
+  return calcFinancials(totalApprovedDeposit, totalWithdraw);
 }
 
-// ── System-wide summary (all customers — admin view) ─────────────────────────
+// ── System-wide financials (admin — all customers) ───────────────────────────
 async function getSystemFinancials() {
   const [depRow] = await Deposit.aggregate([
     { $match: { status: 'Approved' } },
@@ -66,15 +87,7 @@ async function getSystemFinancials() {
   ]);
   const totalWithdraw = witRow?.total || 0;
 
-  const remainingDeposit    = Math.max(0, totalApprovedDeposit - totalWithdraw);
-  const availableWithdrawal = remainingDeposit * 0.20;
-
-  return {
-    totalApprovedDeposit,  // Card 1
-    totalWithdraw,         // Card 2
-    remainingDeposit,      // Card 3
-    availableWithdrawal    // Card 4
-  };
+  return calcFinancials(totalApprovedDeposit, totalWithdraw);
 }
 
 module.exports = { getCustomerFinancials, getSystemFinancials };
