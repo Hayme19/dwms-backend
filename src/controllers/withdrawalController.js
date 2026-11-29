@@ -116,11 +116,41 @@ const getAllWithdrawals = async (req, res) => {
     const { status } = req.query;
     const filter = {};
     if (status) filter.status = status;
+
     const withdrawals = await Withdrawal.find(filter)
       .populate('userId', 'fullName phoneNumber')
       .populate('reviewedBy', 'fullName')
-      .sort({ createdAt: -1 });
-    res.json({ success: true, withdrawals });
+      .sort({ createdAt: -1 })
+      .lean(); // lean returns plain JS objects — all fields guaranteed
+
+    // Ensure cbeAccountNumber and cbeAccountHolder are always present
+    // by falling back to parsing legacy accountDetails field
+    const enriched = withdrawals.map(w => {
+      let cbeAccountNumber = w.cbeAccountNumber || '';
+      let cbeAccountHolder = w.cbeAccountHolder || '';
+
+      // Fallback: parse from legacy accountDetails "CBE | number | holder"
+      if ((!cbeAccountNumber || !cbeAccountHolder) && w.accountDetails) {
+        try {
+          const parsed = JSON.parse(w.accountDetails);
+          cbeAccountNumber = cbeAccountNumber || parsed.accountNumber || '';
+          cbeAccountHolder = cbeAccountHolder || parsed.accountHolder || '';
+        } catch {
+          const parts = w.accountDetails.split('|').map(p => p.trim());
+          cbeAccountNumber = cbeAccountNumber || parts[1] || '';
+          cbeAccountHolder = cbeAccountHolder || parts[2] || '';
+        }
+      }
+
+      return {
+        ...w,
+        cbeAccountNumber,
+        cbeAccountHolder,
+        bankName: w.bankName || 'Commercial Bank of Ethiopia (CBE)'
+      };
+    });
+
+    res.json({ success: true, withdrawals: enriched });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
