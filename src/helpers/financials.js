@@ -1,69 +1,102 @@
 /**
- * financials.js — Single source of truth for all DWMS financial calculations.
+ * financials.js — Single source of truth for DWMS financial calculations.
  *
- * FORMULA (recalculates every time):
- * ────────────────────────────────────
+ * BUSINESS RULES (final, as specified):
+ * ───────────────────────────────────────
+ *  totalApprovedDeposit  = SUM(deposits WHERE status = 'Approved')
+ *                          NEVER decreases when a withdrawal happens.
  *
- *   totalApprovedDeposit = SUM(deposits WHERE status = 'Approved')
- *   totalWithdraw        = SUM(withdrawals WHERE status IN ['Approved','Completed'])
- *                          ↑ Approved counts immediately so Remaining updates right away
+ *  dailyWithdrawalLimit  = totalApprovedDeposit × 20%
+ *                          Based on TOTAL APPROVED DEPOSIT, not remaining deposit.
  *
- *   netBase              = totalApprovedDeposit − totalWithdraw
- *   Remaining Deposit    = netBase ÷ 1.20
- *   Available Withdrawal = netBase − Remaining Deposit  (= netBase × 1/6)
+ *  totalCompletedWithdraw = SUM(withdrawals WHERE status = 'Completed')
  *
- *   Proof: Remaining = Total Approved − Available
- *          Available = Remaining × 20%
- *          R = T − R×0.20  →  R×1.20 = T  →  R = T/1.20  ✓
+ *  24-hour rolling cooldown: customer may submit only ONE withdrawal request
+ *  per rolling 24-hour window (based on exact server timestamp, not calendar day).
  *
- * Rules:
- *   - Total Approved Deposit NEVER decreases.
- *   - Approved AND Completed withdrawals both reduce Remaining immediately.
- *   - Rejected withdrawals do NOT affect any balance.
- *   - System recalculates from live DB on every API call.
+ *  Reservation: Pending + Approved (not yet Completed) withdrawals reserve funds.
+ *  availableNow = dailyWithdrawalLimit - reservedAmount   (never < 0)
  */
 
 const Deposit    = require('../models/Deposit');
 const Withdrawal = require('../models/Withdrawal');
 
-// ── Core formula ──────────────────────────────────────────────────────────────
-function calcFinancials(totalApprovedDeposit, totalWithdraw) {
-  // Net base = approved deposits minus already-completed withdrawals
-  const netBase = Math.max(0, totalApprovedDeposit - totalWithdraw);
-
-  // Remaining Deposit  = netBase ÷ 1.20
-  const remainingDeposit = netBase / 1.20;
-
-  // Available Withdrawal = netBase - remainingDeposit = netBase × (1 - 1/1.20)
-  const availableWithdrawal = netBase - remainingDeposit;
-  // Equivalent: availableWithdrawal = netBase / 6  (since 1 - 1/1.2 = 1/6)
-
-  return {
-    totalApprovedDeposit,          // Card 1 — never decreases
-    totalWithdraw,                 // Card 2 — completed withdrawals only
-    remainingDeposit:   Math.round(remainingDeposit   * 100) / 100,
-    availableWithdrawal: Math.round(availableWithdrawal * 100) / 100
-  };
-}
-
 // ── Per-customer financials ───────────────────────────────────────────────────
 async function getCustomerFinancials(userId) {
+  // Card 1: Total Approved Deposit — NEVER decreases
   const [depRow] = await Deposit.aggregate([
     { $match: { userId, status: 'Approved' } },
     { $group: { _id: null, total: { $sum: '$amount' } } }
   ]);
   const totalApprovedDeposit = depRow?.total || 0;
 
-  const [witRow] = await Withdrawal.aggregate([
-    { $match: { userId, status: { $in: ['Approved', 'Completed'] } } },
+  // Card 2: Total Completed Withdraw
+  const [compRow] = await Withdrawal.aggregate([
+    { $match: { userId, status: 'Completed' } },
     { $group: { _id: null, total: { $sum: '$amount' } } }
   ]);
-  const totalWithdraw = witRow?.total || 0;
+  const totalCompletedWithdraw = compRow?.total || 0;
 
-  return calcFinancials(totalApprovedDeposit, totalWithdraw);
+  // Card 3: Daily Withdrawal Limit = Total Approved Deposit × 20%
+  const dailyWithdrawalLimit = totalApprovedDeposit * 0.20;
+
+  // Reserved: Pending + Approved-but-not-Completed (locks portion of limit)
+  const [resRow] = await Withdrawal.aggregate([
+    { $match: { userId, status: { $in: ['Pending', 'Approved'] } } },
+    { $group: { _id: null, total: { $sum: '$amount' } } }
+  ]);
+  const reservedAmount = resRow?.total || 0;
+
+  // Available right now = limit - reserved
+  const availableNow = Math.max(0, dailyWithdrawalLimit - reservedAmount);
+
+  return {
+    totalApprovedDeposit,    // Card 1 — cumulative, never decreases
+    totalCompletedWithdraw,  // Card 2 — completed only
+    dailyWithdrawalLimit,    // Card 3 — Total Approved × 20%
+    reservedAmount,          // Pending + Approved (reserved)
+    availableNow             // Available right now
+  };
 }
 
-// ── System-wide financials (admin — all customers) ───────────────────────────
+// ── 24-hour rolling cooldown check ───────────────────────────────────────────
+async function getWithdrawalCooldown(userId) {
+  // Find the most recent withdrawal request (any non-rejected/cancelled status)
+  const last = await Withdrawal.findOne({
+    userId,
+    status: { $in: ['Pending', 'Approved', 'Completed'] }
+  }).sort({ createdAt: -1 }).lean();
+
+  const now = new Date();
+
+  if (!last) {
+    return {
+      canWithdraw: true,
+      lastRequestAt: null,
+      nextEligibleAt: null,
+      hoursRemaining: 0,
+      minutesRemaining: 0
+    };
+  }
+
+  const lastAt    = new Date(last.createdAt);
+  const nextAt    = new Date(lastAt.getTime() + 24 * 60 * 60 * 1000); // +24h
+  const msLeft    = nextAt - now;
+  const canWithdraw = msLeft <= 0;
+
+  const hoursRemaining   = canWithdraw ? 0 : Math.floor(msLeft / (1000 * 60 * 60));
+  const minutesRemaining = canWithdraw ? 0 : Math.floor((msLeft % (1000 * 60 * 60)) / (1000 * 60));
+
+  return {
+    canWithdraw,
+    lastRequestAt:  last.createdAt,
+    nextEligibleAt: canWithdraw ? null : nextAt,
+    hoursRemaining,
+    minutesRemaining
+  };
+}
+
+// ── System-wide financials (admin) ───────────────────────────────────────────
 async function getSystemFinancials() {
   const [depRow] = await Deposit.aggregate([
     { $match: { status: 'Approved' } },
@@ -71,13 +104,31 @@ async function getSystemFinancials() {
   ]);
   const totalApprovedDeposit = depRow?.total || 0;
 
-  const [witRow] = await Withdrawal.aggregate([
-    { $match: { status: { $in: ['Approved', 'Completed'] } } },
+  const [compRow] = await Withdrawal.aggregate([
+    { $match: { status: 'Completed' } },
     { $group: { _id: null, total: { $sum: '$amount' } } }
   ]);
-  const totalWithdraw = witRow?.total || 0;
+  const totalCompletedWithdraw = compRow?.total || 0;
 
-  return calcFinancials(totalApprovedDeposit, totalWithdraw);
+  const dailyWithdrawalLimit = totalApprovedDeposit * 0.20;
+
+  const pendingCount  = await Withdrawal.countDocuments({ status: 'Pending' });
+  const approvedCount = await Withdrawal.countDocuments({ status: 'Approved' });
+
+  const [resRow] = await Withdrawal.aggregate([
+    { $match: { status: { $in: ['Pending', 'Approved'] } } },
+    { $group: { _id: null, total: { $sum: '$amount' } } }
+  ]);
+  const reservedAmount = resRow?.total || 0;
+
+  return {
+    totalApprovedDeposit,
+    totalCompletedWithdraw,
+    dailyWithdrawalLimit,
+    reservedAmount,
+    pendingWithdrawalsCount:  pendingCount,
+    approvedNotCompletedCount: approvedCount
+  };
 }
 
-module.exports = { getCustomerFinancials, getSystemFinancials };
+module.exports = { getCustomerFinancials, getWithdrawalCooldown, getSystemFinancials };

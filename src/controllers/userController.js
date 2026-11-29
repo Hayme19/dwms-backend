@@ -1,20 +1,18 @@
 const Deposit    = require('../models/Deposit');
 const Withdrawal = require('../models/Withdrawal');
-const { getCustomerFinancials } = require('../helpers/financials');
+const { getCustomerFinancials, getWithdrawalCooldown } = require('../helpers/financials');
 
 // ─── GET /api/users/dashboard ─────────────────────────────────────────────────
 const getCustomerDashboard = async (req, res) => {
   try {
     const userId = req.user._id;
 
-    // All 4 cards + validation helpers — single source of truth
-    const fin = await getCustomerFinancials(userId);
+    const fin      = await getCustomerFinancials(userId);
+    const cooldown = await getWithdrawalCooldown(userId);
 
-    // Pending counts
     const pendingDeposits    = await Deposit.countDocuments({ userId, status: 'Pending' });
     const pendingWithdrawals = await Withdrawal.countDocuments({ userId, status: 'Pending' });
 
-    // Recent 8 transactions
     const recentDep = await Deposit.find({ userId }).sort({ createdAt: -1 }).limit(4);
     const recentWit = await Withdrawal.find({ userId }).sort({ createdAt: -1 }).limit(4);
     const recentTransactions = [
@@ -25,24 +23,28 @@ const getCustomerDashboard = async (req, res) => {
     res.json({
       success: true,
       summary: {
-        // ── 4 required financial cards ──────────────────────────────────────
-        totalApprovedDeposit:  fin.totalApprovedDeposit,  // Card 1
-        totalWithdraw:         fin.totalWithdraw,          // Card 2
-        remainingDeposit:      fin.remainingDeposit,       // Card 3
-        availableWithdrawal:   fin.availableWithdrawal,    // Card 4
-        // ── withdrawal page helpers ──────────────────────────────────────────
-        reservedAmount:        0,
-        allowedNow:            fin.availableWithdrawal,
-        // ── pending counts ───────────────────────────────────────────────────
+        // ── 4 dashboard cards ───────────────────────────────────────────────
+        totalApprovedDeposit:   fin.totalApprovedDeposit,   // SUM(Approved deposits)
+        totalCompletedWithdraw: fin.totalCompletedWithdraw, // SUM(Completed withdrawals)
+        dailyWithdrawalLimit:   fin.dailyWithdrawalLimit,   // Total Approved × 20%
+        availableNow:           fin.availableNow,           // limit − reserved
+        reservedAmount:         fin.reservedAmount,
+        // ── 24-hour cooldown ────────────────────────────────────────────────
+        canWithdraw:       cooldown.canWithdraw,
+        lastRequestAt:     cooldown.lastRequestAt,
+        nextEligibleAt:    cooldown.nextEligibleAt,
+        hoursRemaining:    cooldown.hoursRemaining,
+        minutesRemaining:  cooldown.minutesRemaining,
+        // ── pending counts ──────────────────────────────────────────────────
         pendingDeposits,
         pendingWithdrawals,
-        // ── backward-compat aliases (old frontend keys) ──────────────────────
+        // ── backward-compat aliases ─────────────────────────────────────────
         totalDeposit:   fin.totalApprovedDeposit,
+        totalWithdraw:  fin.totalCompletedWithdraw,
         totalApproved:  fin.totalApprovedDeposit,
-        maxWithdrawal:  fin.availableWithdrawal,
-        availableNow:   fin.availableWithdrawal,
-        dailyLimit:     fin.availableWithdrawal,
-        remaining:      fin.availableWithdrawal
+        maxWithdrawal:  fin.dailyWithdrawalLimit,
+        remaining:      fin.availableNow,
+        dailyLimit:     fin.dailyWithdrawalLimit
       },
       recentTransactions
     });
