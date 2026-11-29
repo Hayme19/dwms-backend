@@ -8,25 +8,31 @@ const getDashboard = async (req, res) => {
   try {
     const totalCustomers = await User.countDocuments({ role: 'customer' });
 
-    // ── Sum of ALL approved deposits (across all customers) ─────────────────
+    // ── The 4 required financial summary values (all customers) ────────────
+    //   1. totalApprovedDeposit  = SUM of all Approved deposits
+    //   2. totalWithdraw         = SUM of all Completed withdrawals
+    //   3. remainingDeposit      = totalApprovedDeposit − totalWithdraw
+    //   4. availableWithdrawal   = remainingDeposit × 20%
+
     const depositStats = await Deposit.aggregate([
       { $match: { status: 'Approved' } },
       { $group: { _id: null, total: { $sum: '$amount' } } }
     ]);
-    const sumApprovedDeposits = depositStats[0]?.total || 0;
+    const totalApprovedDeposit = depositStats[0]?.total || 0;
 
-    // ── Sum of COMPLETED withdrawals only ───────────────────────────────────
     const completedWithdrawalStats = await Withdrawal.aggregate([
       { $match: { status: 'Completed' } },
       { $group: { _id: null, total: { $sum: '$amount' } } }
     ]);
-    const sumCompletedWithdrawals = completedWithdrawalStats[0]?.total || 0;
+    const totalWithdraw        = completedWithdrawalStats[0]?.total || 0;
+    const remainingDeposit     = Math.max(0, totalApprovedDeposit - totalWithdraw);
+    const availableWithdrawal  = remainingDeposit * 0.20;
 
-    // ── Admin Total Deposit = Approved deposits − Completed withdrawals ──────
-    // This shows the current net balance held in the system
-    const adminTotalDeposit  = Math.max(0, sumApprovedDeposits - sumCompletedWithdrawals);
-    // ── Admin Total Withdraw = only completed withdrawals ───────────────────
-    const adminTotalWithdraw = sumCompletedWithdrawals;
+    // backward-compat aliases
+    const sumApprovedDeposits      = totalApprovedDeposit;
+    const sumCompletedWithdrawals  = totalWithdraw;
+    const adminTotalDeposit        = remainingDeposit;
+    const adminTotalWithdraw       = totalWithdraw;
 
     // ── Pending counts ───────────────────────────────────────────────────────
     const pendingDeposits    = await Deposit.countDocuments({ status: 'Pending' });
@@ -58,22 +64,23 @@ const getDashboard = async (req, res) => {
       success: true,
       stats: {
         totalCustomers,
-        // Admin dashboard deposit = net balance (approved − completed withdrawals)
+        // ── The 4 financial summary cards ──────────────────────────────────
+        totalApprovedDeposit,   // 1. SUM of all Approved deposits
+        totalWithdraw,          // 2. SUM of all Completed withdrawals
+        remainingDeposit,       // 3. totalApprovedDeposit − totalWithdraw
+        availableWithdrawal,    // 4. remainingDeposit × 20%
+        // backward-compat aliases (used by existing frontend code)
         adminTotalDeposit,
-        // Admin dashboard withdraw = sum of completed withdrawals
         adminTotalWithdraw,
-        // Raw sums (for reference)
         sumApprovedDeposits,
         sumCompletedWithdrawals,
-        // Pending
+        // counts
         pendingDeposits,
         pendingWithdrawals,
-        // Counts
         approvedDeposits,
         rejectedDeposits,
         completedWithdrawals,
-        // Backward compat
-        totalApprovedDeposits:    sumApprovedDeposits,
+        totalApprovedDeposits:     sumApprovedDeposits,
         totalProcessedWithdrawals: sumCompletedWithdrawals
       },
       recentDeposits,
