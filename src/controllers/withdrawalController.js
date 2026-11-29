@@ -1,101 +1,24 @@
 const Withdrawal = require('../models/Withdrawal');
 const Deposit    = require('../models/Deposit');
 const AuditLog   = require('../models/AuditLog');
-
-// ══════════════════════════════════════════════════════════════════════════════
-// Helper: calculate a customer's withdrawal limit info
-//
-// SYSTEM FORMULA (as required):
-//
-//   Step 1: totalApproved        = SUM of all Approved deposits        (historical, never decreases)
-//   Step 2: totalCompleted       = SUM of all Completed withdrawals
-//   Step 3: remainingDeposit     = totalApproved − totalCompleted
-//   Step 4: maxWithdrawal        = remainingDeposit × 20%              ← MAX WITHDRAWAL
-//   Step 5: reservedAmount       = SUM of Pending + Approved withdrawals (not yet Completed)
-//   Step 6: availableNow         = maxWithdrawal − reservedAmount      ← AVAILABLE RIGHT NOW
-//
-// ══════════════════════════════════════════════════════════════════════════════
-const getWithdrawalInfo = async (userId) => {
-  // ─── Step 1: Total approved deposits (historical — never decreases) ───────
-  const depResult = await Deposit.aggregate([
-    { $match: { userId, status: 'Approved' } },
-    { $group: { _id: null, total: { $sum: '$amount' } } }
-  ]);
-  const totalApproved = depResult[0]?.total || 0;
-
-  // ─── Step 2: Total COMPLETED withdrawals only ─────────────────────────────
-  const compResult = await Withdrawal.aggregate([
-    { $match: { userId, status: 'Completed' } },
-    { $group: { _id: null, total: { $sum: '$amount' } } }
-  ]);
-  const totalCompleted = compResult[0]?.total || 0;
-
-  // ─── Step 3: Remaining deposit = Approved deposits − Completed withdrawals ─
-  const remainingDeposit = Math.max(0, totalApproved - totalCompleted);
-
-  // ─── Step 4: MAX WITHDRAWAL = Remaining Deposit × 20% ─────────────────────
-  const maxWithdrawal = remainingDeposit * 0.20;
-
-  // ─── Step 5: Reserved amount = Pending + Approved withdrawals (not Completed) ─
-  //    These "lock" part of the limit so the customer cannot over-request.
-  const reservedResult = await Withdrawal.aggregate([
-    { $match: { userId, status: { $in: ['Pending', 'Approved'] } } },
-    { $group: { _id: null, total: { $sum: '$amount' } } }
-  ]);
-  const reservedAmount = reservedResult[0]?.total || 0;
-
-  // ─── Step 6: AVAILABLE RIGHT NOW = Max Withdrawal − Reserved Amount ───────
-  const availableNow = Math.max(0, maxWithdrawal - reservedAmount);
-
-  return {
-    totalApproved,
-    totalCompleted,
-    remainingDeposit,
-    maxWithdrawal,        // = remainingDeposit × 20%
-    reservedAmount,
-    availableNow          // = maxWithdrawal − reservedAmount
-  };
-};
+const { getCustomerFinancials } = require('../helpers/financials');
 
 // ─── GET /api/withdrawals/limit ───────────────────────────────────────────────
 const getDailyLimit = async (req, res) => {
   try {
-    const userId = req.user._id;
-
-    // Total approved deposits
-    const depResult = await Deposit.aggregate([
-      { $match: { userId, status: 'Approved' } },
-      { $group: { _id: null, total: { $sum: '$amount' } } }
-    ]);
-    const totalApproved = depResult[0]?.total || 0;
-
-    // Total completed withdrawals
-    const compResult = await Withdrawal.aggregate([
-      { $match: { userId, status: 'Completed' } },
-      { $group: { _id: null, total: { $sum: '$amount' } } }
-    ]);
-    const totalCompleted = compResult[0]?.total || 0;
-
-    // Remaining deposit = approved − completed
-    const remainingDeposit = Math.max(0, totalApproved - totalCompleted);
-
-    // Max Withdrawal = Available Right Now = Remaining Deposit × 20%
-    // Both values are ALWAYS equal
-    const maxWithdrawal = remainingDeposit * 0.20;
-    const availableNow  = maxWithdrawal;
-
+    const fin = await getCustomerFinancials(req.user._id);
     res.json({
       success: true,
-      totalApproved,
-      totalCompleted,
-      remainingDeposit,
-      maxWithdrawal,
-      availableNow,
-      // backward compat
-      dailyLimit:    maxWithdrawal,
-      remaining:     availableNow,
-      reservedAmount: 0,
-      withdrawnToday: 0
+      totalApproved:        fin.totalApprovedDeposit,
+      totalCompleted:       fin.totalWithdraw,
+      remainingDeposit:     fin.remainingDeposit,
+      maxWithdrawal:        fin.availableWithdrawal,
+      availableNow:         fin.availableWithdrawal,   // = maxWithdrawal (shown to user)
+      reservedAmount:       fin.reservedAmount,
+      allowedNow:           fin.allowedNow,            // actual validated limit
+      // backward-compat
+      dailyLimit:  fin.availableWithdrawal,
+      remaining:   fin.availableWithdrawal
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -107,55 +30,48 @@ const createWithdrawal = async (req, res) => {
   try {
     const { amount, cbeAccountNumber, cbeAccountHolder } = req.body;
 
-    if (!amount) {
+    if (!amount)
       return res.status(400).json({ success: false, message: 'Withdrawal amount is required.' });
-    }
-    if (!cbeAccountNumber?.trim()) {
+    if (!cbeAccountNumber?.trim())
       return res.status(400).json({ success: false, message: 'CBE account number is required.' });
-    }
-    if (!cbeAccountHolder?.trim()) {
+    if (!cbeAccountHolder?.trim())
       return res.status(400).json({ success: false, message: 'CBE account holder name is required.' });
-    }
 
     const requestedAmount = parseFloat(amount);
-    if (isNaN(requestedAmount) || requestedAmount <= 0) {
+    if (isNaN(requestedAmount) || requestedAmount <= 0)
       return res.status(400).json({ success: false, message: 'Amount must be greater than 0.' });
-    }
 
-    // Backend validation — simple formula: Remaining Deposit × 20%
-    const depRes = await Deposit.aggregate([
-      { $match: { userId: req.user._id, status: 'Approved' } },
-      { $group: { _id: null, total: { $sum: '$amount' } } }
-    ]);
-    const totalApproved = depRes[0]?.total || 0;
+    // ── Backend financial validation (single source of truth) ────────────────
+    const fin = await getCustomerFinancials(req.user._id);
 
-    const compRes = await Withdrawal.aggregate([
-      { $match: { userId: req.user._id, status: 'Completed' } },
-      { $group: { _id: null, total: { $sum: '$amount' } } }
-    ]);
-    const totalCompleted = compRes[0]?.total || 0;
-
-    const remainingDeposit = Math.max(0, totalApproved - totalCompleted);
-    const maxWithdrawal    = remainingDeposit * 0.20;  // = availableNow
-
-    if (totalApproved === 0) {
+    if (fin.totalApprovedDeposit === 0)
       return res.status(400).json({
         success: false,
         message: 'You have no approved deposits. Please deposit funds first.'
       });
-    }
-    if (remainingDeposit === 0) {
+
+    if (fin.remainingDeposit === 0)
       return res.status(400).json({
         success: false,
         message: 'Your remaining deposit balance is zero. No withdrawal available.'
       });
-    }
-    if (requestedAmount > maxWithdrawal) {
+
+    if (fin.availableWithdrawal === 0)
       return res.status(400).json({
         success: false,
-        message: `Amount exceeds maximum withdrawal. Available: ETB ${maxWithdrawal.toFixed(2)}`
+        message: 'Your available withdrawal amount (20% of remaining deposit) is ETB 0.00.'
       });
-    }
+
+    // Check against allowedNow: availableWithdrawal − reservedAmount
+    // This prevents multiple pending requests from exceeding the 20% limit
+    if (requestedAmount > fin.allowedNow)
+      return res.status(400).json({
+        success: false,
+        message: `Amount exceeds your available limit. ` +
+          `Max: ETB ${fin.availableWithdrawal.toFixed(2)} ` +
+          `− Reserved: ETB ${fin.reservedAmount.toFixed(2)} ` +
+          `= Allowed: ETB ${fin.allowedNow.toFixed(2)}`
+      });
 
     const withdrawal = await Withdrawal.create({
       userId:           req.user._id,
@@ -200,44 +116,38 @@ const getAllWithdrawals = async (req, res) => {
     const { status } = req.query;
     const filter = {};
     if (status) filter.status = status;
-
     const withdrawals = await Withdrawal.find(filter)
       .populate('userId', 'fullName phoneNumber')
       .populate('reviewedBy', 'fullName')
       .sort({ createdAt: -1 });
-
     res.json({ success: true, withdrawals });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
 };
 
-// ─── PATCH /api/withdrawals/:id/review (admin approve/reject) ─────────────────
+// ─── PATCH /api/withdrawals/:id/review (admin approve / reject) ───────────────
 const reviewWithdrawal = async (req, res) => {
   try {
     const { action, adminNotes, rejectionReason } = req.body;
 
-    if (!['approve', 'reject'].includes(action)) {
+    if (!['approve', 'reject'].includes(action))
       return res.status(400).json({ success: false, message: 'Invalid action.' });
-    }
 
     const withdrawal = await Withdrawal.findById(req.params.id)
       .populate('userId', 'fullName phoneNumber');
 
-    if (!withdrawal) {
+    if (!withdrawal)
       return res.status(404).json({ success: false, message: 'Withdrawal not found.' });
-    }
-    if (withdrawal.status !== 'Pending') {
+    if (withdrawal.status !== 'Pending')
       return res.status(400).json({ success: false, message: 'This withdrawal has already been processed.' });
-    }
 
     const newStatus = action === 'approve' ? 'Approved' : 'Rejected';
-
     withdrawal.status       = newStatus;
     withdrawal.adminNotes   = adminNotes || '';
     withdrawal.reviewedBy   = req.user._id;
     withdrawal.reviewedAt   = new Date();
-    if (action === 'approve') withdrawal.approvedAt    = new Date();
+    if (action === 'approve') withdrawal.approvedAt      = new Date();
     if (action === 'reject')  withdrawal.rejectionReason = rejectionReason || adminNotes || '';
 
     await withdrawal.save();
@@ -263,21 +173,16 @@ const completeWithdrawal = async (req, res) => {
     const { transactionReference, adminNotes } = req.body;
 
     const withdrawal = await Withdrawal.findById(req.params.id);
-    if (!withdrawal) {
+    if (!withdrawal)
       return res.status(404).json({ success: false, message: 'Withdrawal not found.' });
-    }
-    if (withdrawal.status !== 'Approved') {
-      return res.status(400).json({
-        success: false,
-        message: 'Only approved withdrawals can be marked as completed.'
-      });
-    }
+    if (withdrawal.status !== 'Approved')
+      return res.status(400).json({ success: false, message: 'Only approved withdrawals can be completed.' });
 
     withdrawal.status               = 'Completed';
     withdrawal.completedAt          = new Date();
     withdrawal.processedAt          = new Date();
     withdrawal.transactionReference = transactionReference || '';
-    withdrawal.adminNotes           = adminNotes || withdrawal.adminNotes;
+    if (adminNotes) withdrawal.adminNotes = adminNotes;
 
     await withdrawal.save();
 
@@ -286,7 +191,7 @@ const completeWithdrawal = async (req, res) => {
       action:     'complete_withdrawal',
       targetType: 'withdrawal',
       targetId:   withdrawal._id,
-      details:    `Withdrawal #${withdrawal._id} marked Completed. Ref: ${transactionReference || 'N/A'}`
+      details:    `Withdrawal #${withdrawal._id} Completed. Ref: ${transactionReference || 'N/A'}`
     });
 
     res.json({ success: true, message: 'Withdrawal marked as completed.', withdrawal });

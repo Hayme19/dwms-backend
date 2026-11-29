@@ -1,43 +1,22 @@
 const Deposit    = require('../models/Deposit');
 const Withdrawal = require('../models/Withdrawal');
+const { getCustomerFinancials } = require('../helpers/financials');
 
 // ─── GET /api/users/dashboard ─────────────────────────────────────────────────
 const getCustomerDashboard = async (req, res) => {
   try {
     const userId = req.user._id;
 
-    // ── Step 1: Total approved deposits (never decreases) ───────────────────
-    const depResult = await Deposit.aggregate([
-      { $match: { userId, status: 'Approved' } },
-      { $group: { _id: null, total: { $sum: '$amount' } } }
-    ]);
-    const totalDeposit = depResult[0]?.total || 0;
+    // All 4 cards + validation helpers — single source of truth
+    const fin = await getCustomerFinancials(userId);
 
-    // ── Step 2: Total completed withdrawals ──────────────────────────────────
-    const witResult = await Withdrawal.aggregate([
-      { $match: { userId, status: 'Completed' } },
-      { $group: { _id: null, total: { $sum: '$amount' } } }
-    ]);
-    const totalWithdraw = witResult[0]?.total || 0;
-
-    // ── Step 3: Remaining deposit ────────────────────────────────────────────
-    //   remainingDeposit = totalDeposit − totalWithdraw
-    const remainingDeposit = Math.max(0, totalDeposit - totalWithdraw);
-
-    // ── Step 4: Max Withdrawal = Available Right Now ─────────────────────────
-    //   BOTH are EQUAL: Remaining Deposit × 20%
-    //   No reservation deduction — they are always identical
-    const maxWithdrawal = remainingDeposit * 0.20;
-    const availableNow  = maxWithdrawal;        // ← always equal to maxWithdrawal
-
-    // ── Pending counts ───────────────────────────────────────────────────────
+    // Pending counts
     const pendingDeposits    = await Deposit.countDocuments({ userId, status: 'Pending' });
     const pendingWithdrawals = await Withdrawal.countDocuments({ userId, status: 'Pending' });
 
-    // ── Recent 8 transactions ────────────────────────────────────────────────
+    // Recent 8 transactions
     const recentDep = await Deposit.find({ userId }).sort({ createdAt: -1 }).limit(4);
     const recentWit = await Withdrawal.find({ userId }).sort({ createdAt: -1 }).limit(4);
-
     const recentTransactions = [
       ...recentDep.map(d => ({ ...d.toObject(), txType: 'deposit' })),
       ...recentWit.map(w => ({ ...w.toObject(), txType: 'withdrawal' }))
@@ -46,17 +25,24 @@ const getCustomerDashboard = async (req, res) => {
     res.json({
       success: true,
       summary: {
-        totalDeposit,       // SUM of Approved deposits (never decreases)
-        totalWithdraw,      // SUM of Completed withdrawals only
-        remainingDeposit,   // totalDeposit − totalWithdraw
-        maxWithdrawal,      // remainingDeposit × 20%  ← MAX WITHDRAWAL
-        availableNow,       // = maxWithdrawal (always equal) ← AVAILABLE RIGHT NOW
+        // ── 4 required financial cards ──────────────────────────────────────
+        totalApprovedDeposit:  fin.totalApprovedDeposit,  // Card 1
+        totalWithdraw:         fin.totalWithdraw,          // Card 2
+        remainingDeposit:      fin.remainingDeposit,       // Card 3
+        availableWithdrawal:   fin.availableWithdrawal,    // Card 4
+        // ── withdrawal page helpers ──────────────────────────────────────────
+        reservedAmount:        fin.reservedAmount,
+        allowedNow:            fin.allowedNow,
+        // ── pending counts ───────────────────────────────────────────────────
         pendingDeposits,
         pendingWithdrawals,
-        // backward-compat keys
-        totalApproved: totalDeposit,
-        dailyLimit:    maxWithdrawal,
-        remaining:     availableNow
+        // ── backward-compat aliases (old frontend keys) ──────────────────────
+        totalDeposit:   fin.totalApprovedDeposit,
+        totalApproved:  fin.totalApprovedDeposit,
+        maxWithdrawal:  fin.availableWithdrawal,
+        availableNow:   fin.availableWithdrawal,
+        dailyLimit:     fin.availableWithdrawal,
+        remaining:      fin.availableWithdrawal
       },
       recentTransactions
     });
@@ -69,16 +55,13 @@ const getCustomerDashboard = async (req, res) => {
 const getTransactionHistory = async (req, res) => {
   try {
     const { type, status } = req.query;
-
-    let deposits    = [];
-    let withdrawals = [];
+    let deposits = [], withdrawals = [];
 
     if (!type || type === 'deposit') {
       const f = { userId: req.user._id };
       if (status) f.status = status;
       deposits = await Deposit.find(f).sort({ createdAt: -1 });
     }
-
     if (!type || type === 'withdrawal') {
       const f = { userId: req.user._id };
       if (status) f.status = status;
