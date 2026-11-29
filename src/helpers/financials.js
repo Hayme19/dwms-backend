@@ -1,36 +1,26 @@
 /**
  * financials.js — Single source of truth for all DWMS financial calculations.
  *
- * NEW FORMULA (as required):
- * ──────────────────────────
+ * FORMULA (recalculates every time):
+ * ────────────────────────────────────
  *
- *   totalApprovedDeposit  = SUM(deposits WHERE status = 'Approved')
- *   totalWithdraw         = SUM(withdrawals WHERE status = 'Completed')
+ *   totalApprovedDeposit = SUM(deposits WHERE status = 'Approved')
+ *   totalWithdraw        = SUM(withdrawals WHERE status IN ['Approved','Completed'])
+ *                          ↑ Approved counts immediately so Remaining updates right away
  *
- *   Relationship between Remaining and Available:
- *     Remaining Deposit   = Total Approved Deposit  -  Available Withdrawal
- *     Available Withdrawal = Remaining Deposit × 20%
+ *   netBase              = totalApprovedDeposit − totalWithdraw
+ *   Remaining Deposit    = netBase ÷ 1.20
+ *   Available Withdrawal = netBase − Remaining Deposit  (= netBase × 1/6)
  *
- *   Solving algebraically:
- *     Let R = Remaining Deposit
- *     Let A = Available Withdrawal = R × 0.20
- *     Let T = totalApprovedDeposit
- *
- *     R = T - A  =  T - R × 0.20
- *     R + R × 0.20  =  T
- *     R × 1.20  =  T
- *     R  =  T ÷ 1.20
- *     A  =  T  -  R  =  T - (T ÷ 1.20)
- *
- *   This formula recalculates EVERY time a withdrawal is made —
- *   the new totalApprovedDeposit = original approved - completed withdrawals,
- *   so both Remaining and Available update automatically.
+ *   Proof: Remaining = Total Approved − Available
+ *          Available = Remaining × 20%
+ *          R = T − R×0.20  →  R×1.20 = T  →  R = T/1.20  ✓
  *
  * Rules:
- *   - Total Approved Deposit NEVER decreases due to a withdrawal.
- *   - Total Withdraw = only Completed withdrawals.
- *   - Remaining and Available are ALWAYS recalculated from live DB values.
- *   - No hardcoded values, no reserved amounts.
+ *   - Total Approved Deposit NEVER decreases.
+ *   - Approved AND Completed withdrawals both reduce Remaining immediately.
+ *   - Rejected withdrawals do NOT affect any balance.
+ *   - System recalculates from live DB on every API call.
  */
 
 const Deposit    = require('../models/Deposit');
@@ -65,7 +55,7 @@ async function getCustomerFinancials(userId) {
   const totalApprovedDeposit = depRow?.total || 0;
 
   const [witRow] = await Withdrawal.aggregate([
-    { $match: { userId, status: 'Completed' } },
+    { $match: { userId, status: { $in: ['Approved', 'Completed'] } } },
     { $group: { _id: null, total: { $sum: '$amount' } } }
   ]);
   const totalWithdraw = witRow?.total || 0;
@@ -82,7 +72,7 @@ async function getSystemFinancials() {
   const totalApprovedDeposit = depRow?.total || 0;
 
   const [witRow] = await Withdrawal.aggregate([
-    { $match: { status: 'Completed' } },
+    { $match: { status: { $in: ['Approved', 'Completed'] } } },
     { $group: { _id: null, total: { $sum: '$amount' } } }
   ]);
   const totalWithdraw = witRow?.total || 0;
