@@ -31,8 +31,8 @@ const getCustomerDashboard = async (req, res) => {
         remainingDeposit:      fin.remainingDeposit,       // Card 3
         availableWithdrawal:   fin.availableWithdrawal,    // Card 4
         // ── withdrawal page helpers ──────────────────────────────────────────
-        reservedAmount:        fin.reservedAmount,
-        allowedNow:            fin.allowedNow,
+        reservedAmount:        0,
+        allowedNow:            fin.availableWithdrawal,
         // ── pending counts ───────────────────────────────────────────────────
         pendingDeposits,
         pendingWithdrawals,

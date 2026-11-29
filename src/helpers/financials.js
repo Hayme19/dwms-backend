@@ -39,15 +39,8 @@ async function getCustomerFinancials(userId) {
   const remainingDeposit    = Math.max(0, totalApprovedDeposit - totalWithdraw);
   const availableWithdrawal = remainingDeposit * 0.20;
 
-  // reserved = Pending + Approved-but-not-Completed withdrawals
-  const [resRow] = await Withdrawal.aggregate([
-    { $match: { userId, status: { $in: ['Pending', 'Approved'] } } },
-    { $group: { _id: null, total: { $sum: '$amount' } } }
-  ]);
-  const reservedAmount = resRow?.total || 0;
-
-  // allowedNow: how much the customer can actually request right now
-  const allowedNow = Math.max(0, availableWithdrawal - reservedAmount);
+  const reservedAmount = 0;  // reserved logic removed — not used
+  const allowedNow     = availableWithdrawal; // always equal to availableWithdrawal
 
   return {
     totalApprovedDeposit,  // Card 1

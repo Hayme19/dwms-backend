@@ -9,16 +9,15 @@ const getDailyLimit = async (req, res) => {
     const fin = await getCustomerFinancials(req.user._id);
     res.json({
       success: true,
-      totalApproved:        fin.totalApprovedDeposit,
-      totalCompleted:       fin.totalWithdraw,
-      remainingDeposit:     fin.remainingDeposit,
-      maxWithdrawal:        fin.availableWithdrawal,
-      availableNow:         fin.availableWithdrawal,   // = maxWithdrawal (shown to user)
-      reservedAmount:       fin.reservedAmount,
-      allowedNow:           fin.allowedNow,            // actual validated limit
-      // backward-compat
-      dailyLimit:  fin.availableWithdrawal,
-      remaining:   fin.availableWithdrawal
+      totalApproved:    fin.totalApprovedDeposit,
+      totalCompleted:   fin.totalWithdraw,
+      remainingDeposit: fin.remainingDeposit,
+      maxWithdrawal:    fin.availableWithdrawal,
+      availableNow:     fin.availableWithdrawal,
+      reservedAmount:   0,
+      allowedNow:       fin.availableWithdrawal,
+      dailyLimit:       fin.availableWithdrawal,
+      remaining:        fin.availableWithdrawal
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -62,15 +61,11 @@ const createWithdrawal = async (req, res) => {
         message: 'Your available withdrawal amount (20% of remaining deposit) is ETB 0.00.'
       });
 
-    // Check against allowedNow: availableWithdrawal − reservedAmount
-    // This prevents multiple pending requests from exceeding the 20% limit
-    if (requestedAmount > fin.allowedNow)
+    // Check against availableWithdrawal directly (no reservation deduction)
+    if (requestedAmount > fin.availableWithdrawal)
       return res.status(400).json({
         success: false,
-        message: `Amount exceeds your available limit. ` +
-          `Max: ETB ${fin.availableWithdrawal.toFixed(2)} ` +
-          `− Reserved: ETB ${fin.reservedAmount.toFixed(2)} ` +
-          `= Allowed: ETB ${fin.allowedNow.toFixed(2)}`
+        message: `Amount exceeds your available withdrawal limit. Maximum: ETB ${fin.availableWithdrawal.toFixed(2)}`
       });
 
     const withdrawal = await Withdrawal.create({
