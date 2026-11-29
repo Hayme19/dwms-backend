@@ -84,10 +84,10 @@ const getCustomers = async (req, res) => {
       const pendingWithdrawals = await Withdrawal.countDocuments({ userId: c._id, status: 'Pending' });
       return {
         ...c.toObject(),
-        totalApprovedDeposits:   fin.totalApprovedDeposit,
-        totalWithdrawals:        fin.totalWithdraw,
-        remainingDeposit:        fin.remainingDeposit,
-        availableWithdrawal:     fin.availableWithdrawal,
+        totalApprovedDeposits:  fin.totalApprovedDeposit,   // SUM(Approved deposits)
+        totalWithdrawals:       fin.totalWithdraw,           // SUM(Approved+Completed withdrawals)
+        remainingDeposit:       fin.remainingDeposit,        // netBase ÷ 1.20
+        availableWithdrawal:    fin.availableWithdrawal,     // netBase − Remaining
         pendingDeposits,
         pendingWithdrawals
       };
