@@ -31,10 +31,11 @@ const getCustomerDashboard = async (req, res) => {
         reservedAmount:         fin.reservedAmount,
         // ── 24-hour cooldown ────────────────────────────────────────────────
         canWithdraw:       cooldown.canWithdraw,
-        lastRequestAt:     cooldown.lastRequestAt,
+        lastCompletedAt:   cooldown.lastCompletedAt,
         nextEligibleAt:    cooldown.nextEligibleAt,
         hoursRemaining:    cooldown.hoursRemaining,
         minutesRemaining:  cooldown.minutesRemaining,
+        secondsRemaining:  cooldown.secondsRemaining,
         // ── pending counts ──────────────────────────────────────────────────
         pendingDeposits,
         pendingWithdrawals,

@@ -60,39 +60,45 @@ async function getCustomerFinancials(userId) {
 }
 
 // ── 24-hour rolling cooldown check ───────────────────────────────────────────
+// The 24-hour window starts ONLY when a withdrawal is marked Completed.
+// Pending or Approved requests do NOT start the cooldown.
 async function getWithdrawalCooldown(userId) {
-  // Find the most recent withdrawal request (any non-rejected/cancelled status)
-  const last = await Withdrawal.findOne({
+  // Find the most recent COMPLETED withdrawal
+  const lastCompleted = await Withdrawal.findOne({
     userId,
-    status: { $in: ['Pending', 'Approved', 'Completed'] }
-  }).sort({ createdAt: -1 }).lean();
+    status: 'Completed'
+  }).sort({ completedAt: -1, createdAt: -1 }).lean();
 
   const now = new Date();
 
-  if (!last) {
+  if (!lastCompleted) {
     return {
-      canWithdraw: true,
-      lastRequestAt: null,
-      nextEligibleAt: null,
-      hoursRemaining: 0,
-      minutesRemaining: 0
+      canWithdraw:     true,
+      lastCompletedAt: null,
+      nextEligibleAt:  null,
+      hoursRemaining:  0,
+      minutesRemaining: 0,
+      secondsRemaining: 0
     };
   }
 
-  const lastAt    = new Date(last.createdAt);
-  const nextAt    = new Date(lastAt.getTime() + 24 * 60 * 60 * 1000); // +24h
-  const msLeft    = nextAt - now;
+  // Use completedAt if set, else createdAt
+  const completedAt = new Date(lastCompleted.completedAt || lastCompleted.createdAt);
+  const nextAt      = new Date(completedAt.getTime() + 24 * 60 * 60 * 1000);
+  const msLeft      = nextAt - now;
   const canWithdraw = msLeft <= 0;
 
   const hoursRemaining   = canWithdraw ? 0 : Math.floor(msLeft / (1000 * 60 * 60));
   const minutesRemaining = canWithdraw ? 0 : Math.floor((msLeft % (1000 * 60 * 60)) / (1000 * 60));
+  const secondsRemaining = canWithdraw ? 0 : Math.floor((msLeft % (1000 * 60)) / 1000);
 
   return {
     canWithdraw,
-    lastRequestAt:  last.createdAt,
-    nextEligibleAt: canWithdraw ? null : nextAt,
+    lastCompletedAt:  lastCompleted.completedAt || lastCompleted.createdAt,
+    nextEligibleAt:   canWithdraw ? null : nextAt,
     hoursRemaining,
-    minutesRemaining
+    minutesRemaining,
+    secondsRemaining
   };
 }
 

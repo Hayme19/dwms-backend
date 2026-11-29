@@ -11,22 +11,21 @@ const getDailyLimit = async (req, res) => {
 
     res.json({
       success: true,
-      // Financial
       totalApprovedDeposit:   fin.totalApprovedDeposit,
       totalCompletedWithdraw: fin.totalCompletedWithdraw,
       dailyWithdrawalLimit:   fin.dailyWithdrawalLimit,
       reservedAmount:         fin.reservedAmount,
       availableNow:           fin.availableNow,
-      // 24-hour cooldown
-      canWithdraw:       cooldown.canWithdraw,
-      lastRequestAt:     cooldown.lastRequestAt,
-      nextEligibleAt:    cooldown.nextEligibleAt,
-      hoursRemaining:    cooldown.hoursRemaining,
-      minutesRemaining:  cooldown.minutesRemaining,
+      canWithdraw:            cooldown.canWithdraw,
+      lastCompletedAt:        cooldown.lastCompletedAt,
+      nextEligibleAt:         cooldown.nextEligibleAt,
+      hoursRemaining:         cooldown.hoursRemaining,
+      minutesRemaining:       cooldown.minutesRemaining,
+      secondsRemaining:       cooldown.secondsRemaining,
       // backward compat
-      maxWithdrawal: fin.dailyWithdrawalLimit,
-      remaining:     fin.availableNow,
-      dailyLimit:    fin.dailyWithdrawalLimit
+      maxWithdrawal:  fin.dailyWithdrawalLimit,
+      remaining:      fin.availableNow,
+      dailyLimit:     fin.dailyWithdrawalLimit
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -49,17 +48,18 @@ const createWithdrawal = async (req, res) => {
     if (isNaN(requestedAmount) || requestedAmount <= 0)
       return res.status(400).json({ success: false, message: 'Amount must be greater than 0.' });
 
-    // ── 24-hour rolling cooldown check ───────────────────────────────────────
+    // ── 24-hour rolling cooldown check (starts from last Completed withdrawal) ─
     const cooldown = await getWithdrawalCooldown(req.user._id);
     if (!cooldown.canWithdraw) {
       return res.status(429).json({
         success: false,
-        message: `You can only submit one withdrawal request every 24 hours. ` +
+        message: `You can only submit one withdrawal every 24 hours after a completed withdrawal. ` +
           `Next eligible: ${new Date(cooldown.nextEligibleAt).toLocaleString()} ` +
           `(${cooldown.hoursRemaining}h ${cooldown.minutesRemaining}m remaining).`,
         nextEligibleAt:   cooldown.nextEligibleAt,
         hoursRemaining:   cooldown.hoursRemaining,
-        minutesRemaining: cooldown.minutesRemaining
+        minutesRemaining: cooldown.minutesRemaining,
+        secondsRemaining: cooldown.secondsRemaining
       });
     }
 
