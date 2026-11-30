@@ -1,6 +1,7 @@
-const Deposit    = require('../models/Deposit');
-const Withdrawal = require('../models/Withdrawal');
-const { getCustomerFinancials, getWithdrawalCooldown } = require('../helpers/financials');
+const Deposit         = require('../models/Deposit');
+const Withdrawal      = require('../models/Withdrawal');
+const AllowanceLedger = require('../models/AllowanceLedger');
+const { getCustomerFinancials, getWithdrawalCooldown, getWithdrawalLockStatus } = require('../helpers/financials');
 
 // ─── GET /api/users/dashboard ─────────────────────────────────────────────────
 const getCustomerDashboard = async (req, res) => {
@@ -8,7 +9,7 @@ const getCustomerDashboard = async (req, res) => {
     const userId = req.user._id;
 
     const fin      = await getCustomerFinancials(userId);
-    const cooldown = await getWithdrawalCooldown(userId);
+    const cooldown = await getWithdrawalLockStatus(userId);
 
     const pendingDeposits    = await Deposit.countDocuments({ userId, status: 'Pending' });
     const pendingWithdrawals = await Withdrawal.countDocuments({ userId, status: 'Pending' });
@@ -20,26 +21,43 @@ const getCustomerDashboard = async (req, res) => {
       ...recentWit.map(w => ({ ...w.toObject(), txType: 'withdrawal' }))
     ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 8);
 
+    // Fetch invitation code and link for the current user
+    const User = require('../models/User');
+    const userDoc = await User.findById(userId).lean();
+    const frontendBase = process.env.FRONTEND_URL || 'https://dwms-frontend.netlify.app';
+    const inviteLink = userDoc?.invitationCode
+      ? `${frontendBase}/pages/register-customer.html?ref=${userDoc.invitationCode}`
+      : null;
+
     res.json({
       success: true,
       summary: {
-        // ── 4 dashboard cards ───────────────────────────────────────────────
-        totalApprovedDeposit:   fin.totalApprovedDeposit,   // SUM(Approved deposits)
-        totalCompletedWithdraw: fin.totalCompletedWithdraw, // SUM(Completed withdrawals)
-        dailyWithdrawalLimit:   fin.dailyWithdrawalLimit,   // Total Approved × 20%
-        availableNow:           fin.availableNow,           // limit − reserved
+        // ── 4 original dashboard cards ──────────────────────────────────────
+        totalApprovedDeposit:   fin.totalApprovedDeposit,
+        totalCompletedWithdraw: fin.totalCompletedWithdraw,
+        dailyWithdrawalLimit:   fin.dailyWithdrawalLimit,
+        availableNow:           fin.availableNow,
         reservedAmount:         fin.reservedAmount,
-        // ── 24-hour cooldown ────────────────────────────────────────────────
+        // ── New allowance breakdown ──────────────────────────────────────────
+        directAllowance:        fin.directAllowance,
+        invitationAllowance:    fin.invitationAllowance,
+        totalAllowance:         fin.totalAllowance,
+        // ── Withdrawal lock ──────────────────────────────────────────────────
         canWithdraw:       cooldown.canWithdraw,
-        lastCompletedAt:   cooldown.lastCompletedAt,
+        lockedAt:          cooldown.lockedAt,
+        lockUntil:         cooldown.lockUntil,
+        lastCompletedAt:   cooldown.lockedAt,  // backward compat
         nextEligibleAt:    cooldown.nextEligibleAt,
         hoursRemaining:    cooldown.hoursRemaining,
         minutesRemaining:  cooldown.minutesRemaining,
         secondsRemaining:  cooldown.secondsRemaining,
-        // ── pending counts ──────────────────────────────────────────────────
+        // ── Pending counts ───────────────────────────────────────────────────
         pendingDeposits,
         pendingWithdrawals,
-        // ── backward-compat aliases ─────────────────────────────────────────
+        // ── Invitation ───────────────────────────────────────────────────────
+        invitationCode: userDoc?.invitationCode || null,
+        inviteLink,
+        // ── Backward-compat aliases ──────────────────────────────────────────
         totalDeposit:   fin.totalApprovedDeposit,
         totalWithdraw:  fin.totalCompletedWithdraw,
         totalApproved:  fin.totalApprovedDeposit,
@@ -82,4 +100,28 @@ const getTransactionHistory = async (req, res) => {
   }
 };
 
-module.exports = { getTransactionHistory, getCustomerDashboard };
+// ─── GET /api/users/invitation-code ───────────────────────────────────────────
+const getInvitationCode = async (req, res) => {
+  try {
+    const User = require('../models/User');
+    const user = await User.findById(req.user._id).lean();
+    const frontendBase = process.env.FRONTEND_URL || 'https://dwms-frontend.netlify.app';
+    const inviteLink = `${frontendBase}/pages/register-customer.html?ref=${user.invitationCode}`;
+    res.json({ success: true, invitationCode: user.invitationCode, inviteLink });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─── GET /api/users/allowances ────────────────────────────────────────────────
+const getAllowances = async (req, res) => {
+  try {
+    const entries = await AllowanceLedger.find({ customerId: req.user._id })
+      .sort({ createdAt: -1 }).lean();
+    res.json({ success: true, allowances: entries });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+module.exports = { getTransactionHistory, getCustomerDashboard, getInvitationCode, getAllowances };

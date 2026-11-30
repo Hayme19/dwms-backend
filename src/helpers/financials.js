@@ -1,106 +1,118 @@
 /**
  * financials.js — Single source of truth for DWMS financial calculations.
  *
- * BUSINESS RULES (final, as specified):
- * ───────────────────────────────────────
- *  totalApprovedDeposit  = SUM(deposits WHERE status = 'Approved')
- *                          NEVER decreases when a withdrawal happens.
+ * BUSINESS RULES (allowance-based, as specified):
+ * ───────────────────────────────────────────────
+ *  totalApprovedDeposit = SUM(deposits WHERE status='Approved')
  *
- *  dailyWithdrawalLimit  = totalApprovedDeposit × 20%
- *                          Based on TOTAL APPROVED DEPOSIT, not remaining deposit.
+ *  directAllowance   = SUM(AllowanceLedger WHERE customerId & type='DIRECT_DEPOSIT' & status='ACTIVE')
+ *  invitationAllowance = SUM(AllowanceLedger WHERE customerId & type='INVITATION' & status='ACTIVE')
+ *  totalAllowance    = directAllowance + invitationAllowance
  *
- *  totalCompletedWithdraw = SUM(withdrawals WHERE status = 'Completed')
+ *  reserved          = SUM(withdrawals WHERE status IN ['Pending','Approved'])
+ *  completed         = SUM(withdrawals WHERE status='Completed')
  *
- *  24-hour rolling cooldown: customer may submit only ONE withdrawal request
- *  per rolling 24-hour window (based on exact server timestamp, not calendar day).
+ *  availableNow      = MAX(0, totalAllowance - reserved - completed)
  *
- *  Reservation: Pending + Approved (not yet Completed) withdrawals reserve funds.
- *  availableNow = dailyWithdrawalLimit - reservedAmount   (never < 0)
+ *  Withdrawal lock: starts when a withdrawal REQUEST is submitted.
+ *  Stored in the WithdrawalLock collection (one doc per user).
  */
 
-const Deposit    = require('../models/Deposit');
-const Withdrawal = require('../models/Withdrawal');
+const Deposit         = require('../models/Deposit');
+const Withdrawal      = require('../models/Withdrawal');
+const AllowanceLedger = require('../models/AllowanceLedger');
+const WithdrawalLock  = require('../models/WithdrawalLock');
 
 // ── Per-customer financials ───────────────────────────────────────────────────
 async function getCustomerFinancials(userId) {
-  // Card 1: Total Approved Deposit — NEVER decreases
+  // Total Approved Deposit — never decreases
   const [depRow] = await Deposit.aggregate([
     { $match: { userId, status: 'Approved' } },
     { $group: { _id: null, total: { $sum: '$amount' } } }
   ]);
   const totalApprovedDeposit = depRow?.total || 0;
 
-  // Card 2: Total Completed Withdraw
+  // Direct deposit allowance (20%) — ACTIVE entries only
+  const [dirRow] = await AllowanceLedger.aggregate([
+    { $match: { customerId: userId, type: 'DIRECT_DEPOSIT', status: 'ACTIVE' } },
+    { $group: { _id: null, total: { $sum: '$allowanceAmount' } } }
+  ]);
+  const directAllowance = dirRow?.total || 0;
+
+  // Invitation allowance (10%) — ACTIVE entries only
+  const [invRow] = await AllowanceLedger.aggregate([
+    { $match: { customerId: userId, type: 'INVITATION', status: 'ACTIVE' } },
+    { $group: { _id: null, total: { $sum: '$allowanceAmount' } } }
+  ]);
+  const invitationAllowance = invRow?.total || 0;
+
+  const totalAllowance = directAllowance + invitationAllowance;
+
+  // Completed withdrawals
   const [compRow] = await Withdrawal.aggregate([
     { $match: { userId, status: 'Completed' } },
     { $group: { _id: null, total: { $sum: '$amount' } } }
   ]);
   const totalCompletedWithdraw = compRow?.total || 0;
 
-  // Card 3: Daily Withdrawal Limit = Total Approved Deposit × 20%
-  const dailyWithdrawalLimit = totalApprovedDeposit * 0.20;
-
-  // Reserved: Pending + Approved-but-not-Completed (locks portion of limit)
+  // Reserved: Pending + Approved-but-not-Completed
   const [resRow] = await Withdrawal.aggregate([
     { $match: { userId, status: { $in: ['Pending', 'Approved'] } } },
     { $group: { _id: null, total: { $sum: '$amount' } } }
   ]);
   const reservedAmount = resRow?.total || 0;
 
-  // Available right now = limit - reserved
-  const availableNow = Math.max(0, dailyWithdrawalLimit - reservedAmount);
+  const availableNow = Math.max(0, totalAllowance - reservedAmount - totalCompletedWithdraw);
 
   return {
-    totalApprovedDeposit,    // Card 1 — cumulative, never decreases
-    totalCompletedWithdraw,  // Card 2 — completed only
-    dailyWithdrawalLimit,    // Card 3 — Total Approved × 20%
-    reservedAmount,          // Pending + Approved (reserved)
-    availableNow             // Available right now
+    totalApprovedDeposit,
+    directAllowance,
+    invitationAllowance,
+    totalAllowance,
+    dailyWithdrawalLimit: totalAllowance,  // alias for backward compat
+    reservedAmount,
+    totalCompletedWithdraw,
+    availableNow
   };
 }
 
-// ── 24-hour rolling cooldown check ───────────────────────────────────────────
-// The 24-hour window starts ONLY when a withdrawal is marked Completed.
-// Pending or Approved requests do NOT start the cooldown.
-async function getWithdrawalCooldown(userId) {
-  // Find the most recent COMPLETED withdrawal
-  const lastCompleted = await Withdrawal.findOne({
-    userId,
-    status: 'Completed'
-  }).sort({ completedAt: -1, createdAt: -1 }).lean();
+// ── Withdrawal lock status ────────────────────────────────────────────────────
+// The lock starts when a withdrawal REQUEST is submitted.
+// Stored in WithdrawalLock collection (one document per user).
+async function getWithdrawalLockStatus(userId) {
+  const lock = await WithdrawalLock.findOne({ userId }).lean();
+  const now  = new Date();
 
-  const now = new Date();
-
-  if (!lastCompleted) {
+  if (!lock || lock.lockUntil <= now) {
     return {
-      canWithdraw:     true,
-      lastCompletedAt: null,
-      nextEligibleAt:  null,
-      hoursRemaining:  0,
+      canWithdraw:      true,
+      lockedAt:         null,
+      lockUntil:        null,
+      hoursRemaining:   0,
       minutesRemaining: 0,
-      secondsRemaining: 0
+      secondsRemaining: 0,
+      nextEligibleAt:   null
     };
   }
 
-  // Use completedAt if set, else createdAt
-  const completedAt = new Date(lastCompleted.completedAt || lastCompleted.createdAt);
-  const nextAt      = new Date(completedAt.getTime() + 24 * 60 * 60 * 1000);
-  const msLeft      = nextAt - now;
-  const canWithdraw = msLeft <= 0;
-
-  const hoursRemaining   = canWithdraw ? 0 : Math.floor(msLeft / (1000 * 60 * 60));
-  const minutesRemaining = canWithdraw ? 0 : Math.floor((msLeft % (1000 * 60 * 60)) / (1000 * 60));
-  const secondsRemaining = canWithdraw ? 0 : Math.floor((msLeft % (1000 * 60)) / 1000);
+  const msLeft           = lock.lockUntil - now;
+  const hoursRemaining   = Math.floor(msLeft / (1000 * 60 * 60));
+  const minutesRemaining = Math.floor((msLeft % (1000 * 60 * 60)) / (1000 * 60));
+  const secondsRemaining = Math.floor((msLeft % (1000 * 60)) / 1000);
 
   return {
-    canWithdraw,
-    lastCompletedAt:  lastCompleted.completedAt || lastCompleted.createdAt,
-    nextEligibleAt:   canWithdraw ? null : nextAt,
+    canWithdraw:      false,
+    lockedAt:         lock.lockedAt,
+    lockUntil:        lock.lockUntil,
+    nextEligibleAt:   lock.lockUntil,
     hoursRemaining,
     minutesRemaining,
     secondsRemaining
   };
 }
+
+// Backward-compat alias: existing callers that import getWithdrawalCooldown still work
+const getWithdrawalCooldown = getWithdrawalLockStatus;
 
 // ── System-wide financials (admin) ───────────────────────────────────────────
 async function getSystemFinancials() {
@@ -127,14 +139,45 @@ async function getSystemFinancials() {
   ]);
   const reservedAmount = resRow?.total || 0;
 
+  // Approved-but-not-completed withdrawal amount
+  const [approvedAmtRow] = await Withdrawal.aggregate([
+    { $match: { status: 'Approved' } },
+    { $group: { _id: null, total: { $sum: '$amount' } } }
+  ]);
+  const approvedNotCompletedAmount = approvedAmtRow?.total || 0;
+
+  // System-wide AllowanceLedger sums (all statuses)
+  const [dirRow] = await AllowanceLedger.aggregate([
+    { $match: { type: 'DIRECT_DEPOSIT' } },
+    { $group: { _id: null, total: { $sum: '$allowanceAmount' } } }
+  ]);
+  const totalDirectAllowanceGenerated = dirRow?.total || 0;
+
+  const [invRow] = await AllowanceLedger.aggregate([
+    { $match: { type: 'INVITATION' } },
+    { $group: { _id: null, total: { $sum: '$allowanceAmount' } } }
+  ]);
+  const totalInvitationAllowanceGenerated = invRow?.total || 0;
+
+  const totalAllowanceGenerated = totalDirectAllowanceGenerated + totalInvitationAllowanceGenerated;
+
   return {
     totalApprovedDeposit,
     totalCompletedWithdraw,
     dailyWithdrawalLimit,
     reservedAmount,
-    pendingWithdrawalsCount:  pendingCount,
-    approvedNotCompletedCount: approvedCount
+    pendingWithdrawalsCount:          pendingCount,
+    approvedNotCompletedCount:        approvedCount,
+    approvedNotCompletedAmount,
+    totalDirectAllowanceGenerated,
+    totalInvitationAllowanceGenerated,
+    totalAllowanceGenerated
   };
 }
 
-module.exports = { getCustomerFinancials, getWithdrawalCooldown, getSystemFinancials };
+module.exports = {
+  getCustomerFinancials,
+  getWithdrawalLockStatus,
+  getWithdrawalCooldown,
+  getSystemFinancials
+};

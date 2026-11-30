@@ -29,13 +29,26 @@ const userSchema = new mongoose.Schema({
   isActive: {
     type: Boolean,
     default: true
+  },
+  invitationCode: {
+    type: String
+  },
+  referredBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
   }
 }, {
   timestamps: true
 });
 
-// Hash password before saving
+userSchema.index({ invitationCode: 1 }, { unique: true, sparse: true });
+
+// Hash password before saving; also generate invitationCode for new users
 userSchema.pre('save', async function(next) {
+  if (this.isNew && !this.invitationCode) {
+    this.invitationCode = require('crypto').randomUUID();
+  }
   if (!this.isModified('password')) return next();
   this.password = await bcrypt.hash(this.password, 12);
   next();

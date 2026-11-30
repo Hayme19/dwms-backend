@@ -1,23 +1,28 @@
 const Withdrawal = require('../models/Withdrawal');
 const Deposit    = require('../models/Deposit');
 const AuditLog   = require('../models/AuditLog');
-const { getCustomerFinancials, getWithdrawalCooldown } = require('../helpers/financials');
+const { getCustomerFinancials, getWithdrawalCooldown, getWithdrawalLockStatus } = require('../helpers/financials');
 
 // ─── GET /api/withdrawals/limit ───────────────────────────────────────────────
 const getDailyLimit = async (req, res) => {
   try {
     const fin      = await getCustomerFinancials(req.user._id);
-    const cooldown = await getWithdrawalCooldown(req.user._id);
+    const cooldown = await getWithdrawalLockStatus(req.user._id);
 
     res.json({
       success: true,
       totalApprovedDeposit:   fin.totalApprovedDeposit,
       totalCompletedWithdraw: fin.totalCompletedWithdraw,
       dailyWithdrawalLimit:   fin.dailyWithdrawalLimit,
+      directAllowance:        fin.directAllowance,
+      invitationAllowance:    fin.invitationAllowance,
+      totalAllowance:         fin.totalAllowance,
       reservedAmount:         fin.reservedAmount,
       availableNow:           fin.availableNow,
       canWithdraw:            cooldown.canWithdraw,
-      lastCompletedAt:        cooldown.lastCompletedAt,
+      lockedAt:               cooldown.lockedAt,
+      lockUntil:              cooldown.lockUntil,
+      lastCompletedAt:        cooldown.lockedAt,  // backward compat alias
       nextEligibleAt:         cooldown.nextEligibleAt,
       hoursRemaining:         cooldown.hoursRemaining,
       minutesRemaining:       cooldown.minutesRemaining,
@@ -48,12 +53,12 @@ const createWithdrawal = async (req, res) => {
     if (isNaN(requestedAmount) || requestedAmount <= 0)
       return res.status(400).json({ success: false, message: 'Amount must be greater than 0.' });
 
-    // ── 24-hour rolling cooldown check (starts from last Completed withdrawal) ─
-    const cooldown = await getWithdrawalCooldown(req.user._id);
+    // ── 24-hour rolling cooldown check (starts from last withdrawal REQUEST) ─
+    const cooldown = await getWithdrawalLockStatus(req.user._id);
     if (!cooldown.canWithdraw) {
       return res.status(429).json({
         success: false,
-        message: `You can only submit one withdrawal every 24 hours after a completed withdrawal. ` +
+        message: `You can only submit one withdrawal every 24 hours after submitting a request. ` +
           `Next eligible: ${new Date(cooldown.nextEligibleAt).toLocaleString()} ` +
           `(${cooldown.hoursRemaining}h ${cooldown.minutesRemaining}m remaining).`,
         nextEligibleAt:   cooldown.nextEligibleAt,
@@ -72,23 +77,23 @@ const createWithdrawal = async (req, res) => {
         message: 'You have no approved deposits. Please deposit funds first.'
       });
 
-    if (fin.dailyWithdrawalLimit === 0)
+    if (fin.totalAllowance === 0)
       return res.status(400).json({
         success: false,
-        message: 'Your daily withdrawal limit is ETB 0.00.'
+        message: 'Your withdrawal allowance is ETB 0.00. No approved deposits have generated allowances yet.'
       });
 
-    if (requestedAmount > fin.dailyWithdrawalLimit)
+    if (requestedAmount > fin.totalAllowance)
       return res.status(400).json({
         success: false,
-        message: `Amount exceeds your daily withdrawal limit of ETB ${fin.dailyWithdrawalLimit.toFixed(2)}.`
+        message: `Amount exceeds your total withdrawal allowance of ETB ${fin.totalAllowance.toFixed(2)}.`
       });
 
     if (requestedAmount > fin.availableNow)
       return res.status(400).json({
         success: false,
         message: `Amount exceeds available funds. ` +
-          `Limit: ETB ${fin.dailyWithdrawalLimit.toFixed(2)}, ` +
+          `Allowance: ETB ${fin.totalAllowance.toFixed(2)}, ` +
           `Reserved: ETB ${fin.reservedAmount.toFixed(2)}, ` +
           `Available: ETB ${fin.availableNow.toFixed(2)}.`
       });
@@ -103,6 +108,20 @@ const createWithdrawal = async (req, res) => {
       accountDetails:   `CBE | ${cbeAccountNumber.trim()} | ${cbeAccountHolder.trim()}`,
       status:           'Pending'
     });
+
+    // ── Upsert WithdrawalLock: 24-hour lock starts at request submission ──────
+    const WithdrawalLock = require('../models/WithdrawalLock');
+    const lockNow = new Date();
+    await WithdrawalLock.findOneAndUpdate(
+      { userId: req.user._id },
+      {
+        userId: req.user._id,
+        lockedAt: lockNow,
+        lockUntil: new Date(lockNow.getTime() + 24 * 60 * 60 * 1000),
+        lastWithdrawalRequestId: withdrawal._id
+      },
+      { upsert: true, new: true }
+    );
 
     await withdrawal.populate('userId', 'fullName phoneNumber');
 

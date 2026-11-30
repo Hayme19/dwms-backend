@@ -40,6 +40,11 @@ const getDashboard = async (req, res) => {
         pendingWithdrawals,
         approvedNotCompleted,
         completedWithdrawals,
+        // ── New allowance metrics ────────────────────────────────────────────
+        totalDirectAllowanceGenerated:   fin.totalDirectAllowanceGenerated,
+        totalInvitationAllowanceGenerated: fin.totalInvitationAllowanceGenerated,
+        totalAllowanceGenerated:         fin.totalAllowanceGenerated,
+        approvedNotCompletedAmount:      fin.approvedNotCompletedAmount,
         // ── backward compat ──────────────────────────────────────────────────
         totalApprovedDeposits:     fin.totalApprovedDeposit,
         totalWithdraw:             fin.totalCompletedWithdraw,
@@ -122,4 +127,18 @@ const getAuditLogs = async (req, res) => {
   }
 };
 
-module.exports = { getDashboard, getCustomers, getCustomerTransactions, getAuditLogs };
+// ─── GET /api/admin/allowances ───────────────────────────────────────────────
+const getAllowancesAdmin = async (req, res) => {
+  try {
+    const AllowanceLedger = require('../models/AllowanceLedger');
+    const allowances = await AllowanceLedger.find({})
+      .populate('customerId', 'fullName phoneNumber')
+      .populate('sourceDepositOwnerId', 'fullName phoneNumber')
+      .sort({ createdAt: -1 }).lean();
+    res.json({ success: true, allowances });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+module.exports = { getDashboard, getCustomers, getCustomerTransactions, getAuditLogs, getAllowancesAdmin };

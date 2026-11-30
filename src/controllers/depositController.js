@@ -126,6 +126,67 @@ const reviewDeposit = async (req, res) => {
       details: `Deposit #${deposit._id} ${newStatus} by admin ${req.user.fullName}`
     });
 
+    // Generate allowance entries when a deposit is approved
+    if (action === 'approve') {
+      try {
+        const AllowanceLedger = require('../models/AllowanceLedger');
+        const User = require('../models/User');
+        const now = new Date();
+        const windowEnd = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+
+        // A) DIRECT_DEPOSIT allowance (20%) for deposit owner
+        await AllowanceLedger.findOneAndUpdate(
+          { sourceDepositId: deposit._id, type: 'DIRECT_DEPOSIT', customerId: deposit.userId },
+          {
+            $setOnInsert: {
+              customerId: deposit.userId,
+              sourceDepositId: deposit._id,
+              sourceDepositOwnerId: deposit.userId,
+              referrerId: null,
+              type: 'DIRECT_DEPOSIT',
+              percentage: 20,
+              sourceDepositAmount: deposit.amount,
+              allowanceAmount: deposit.amount * 0.20,
+              approvalTimestamp: now,
+              windowStart: now,
+              windowEnd: windowEnd,
+              status: 'ACTIVE',
+              consumedByWithdrawalId: null
+            }
+          },
+          { upsert: true, new: true }
+        );
+
+        // B) INVITATION allowance (10%) for referrer, if deposit owner was referred
+        const depositOwner = await User.findById(deposit.userId).lean();
+        if (depositOwner && depositOwner.referredBy) {
+          await AllowanceLedger.findOneAndUpdate(
+            { sourceDepositId: deposit._id, type: 'INVITATION', customerId: depositOwner.referredBy },
+            {
+              $setOnInsert: {
+                customerId: depositOwner.referredBy,
+                sourceDepositId: deposit._id,
+                sourceDepositOwnerId: deposit.userId,
+                referrerId: depositOwner.referredBy,
+                type: 'INVITATION',
+                percentage: 10,
+                sourceDepositAmount: deposit.amount,
+                allowanceAmount: deposit.amount * 0.10,
+                approvalTimestamp: now,
+                windowStart: now,
+                windowEnd: windowEnd,
+                status: 'ACTIVE',
+                consumedByWithdrawalId: null
+              }
+            },
+            { upsert: true, new: true }
+          );
+        }
+      } catch (allowanceErr) {
+        console.error('Allowance generation error (non-fatal):', allowanceErr.message);
+      }
+    }
+
     res.json({ success: true, message: `Deposit ${newStatus} successfully.`, deposit });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

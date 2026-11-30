@@ -27,7 +27,17 @@ const registerCustomer = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Phone number already registered.' });
     }
 
-    const user = await User.create({ fullName, phoneNumber, password, role: 'customer' });
+    // Optional invitation code — look up referrer, ignore silently if not found
+    const rawCode = req.body.invitationCode || req.query.invitationCode;
+    const createData = { fullName, phoneNumber, password, role: 'customer' };
+    if (rawCode) {
+      const referrer = await User.findOne({ invitationCode: rawCode.trim() });
+      if (referrer) {
+        createData.referredBy = referrer._id;
+      }
+    }
+
+    const user = await User.create(createData);
     const token = generateToken(user._id);
 
     res.status(201).json({
