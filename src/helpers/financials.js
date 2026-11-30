@@ -72,10 +72,12 @@ async function getCustomerFinancials(userId) {
   // Daily Withdrawal Limit = Total Approved Deposit × 20% (always deposit-based)
   const dailyWithdrawalLimit = depositBased20;
 
-  // Available Right Now = limit + invitation - reserved - completed
+  // Available Right Now = limit - reserved - completed (never negative)
+  // Reserved cannot exceed the limit — cap it
+  const effectiveReserved = Math.min(reservedAmount, dailyWithdrawalLimit);
   const availableNow = Math.max(
     0,
-    dailyWithdrawalLimit + invitationAllowance - reservedAmount - totalCompletedWithdraw
+    dailyWithdrawalLimit + invitationAllowance - effectiveReserved - totalCompletedWithdraw
   );
 
   return {
