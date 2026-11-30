@@ -83,14 +83,29 @@ const getCustomers = async (req, res) => {
       const fin = await getCustomerFinancials(c._id);
       const pendingDeposits    = await Deposit.countDocuments({ userId: c._id, status: 'Pending' });
       const pendingWithdrawals = await Withdrawal.countDocuments({ userId: c._id, status: 'Pending' });
+
+      // Referral info
+      let referredByName = null;
+      if (c.referredBy) {
+        const referrer = await User.findById(c.referredBy).select('fullName phoneNumber').lean();
+        referredByName = referrer ? `${referrer.fullName} (${referrer.phoneNumber})` : null;
+      }
+
+      // Count how many customers this customer has invited
+      const invitedCount = await User.countDocuments({ referredBy: c._id });
+
       return {
         ...c.toObject(),
         totalApprovedDeposits:  fin.totalApprovedDeposit,
         totalWithdrawals:       fin.totalCompletedWithdraw,
         dailyWithdrawalLimit:   fin.dailyWithdrawalLimit,
+        remainingDeposit:       fin.totalApprovedDeposit - fin.totalCompletedWithdraw,
+        availableWithdrawal:    fin.availableNow,
         availableNow:           fin.availableNow,
         pendingDeposits,
-        pendingWithdrawals
+        pendingWithdrawals,
+        referredByName,
+        invitedCount
       };
     }));
 
