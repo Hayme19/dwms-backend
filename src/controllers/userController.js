@@ -21,13 +21,15 @@ const getCustomerDashboard = async (req, res) => {
       ...recentWit.map(w => ({ ...w.toObject(), txType: 'withdrawal' }))
     ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 8);
 
-    // Fetch invitation code and link for the current user
+    // Fetch invitation code — auto-generate for existing users who don't have one
     const User = require('../models/User');
-    const userDoc = await User.findById(userId).lean();
-    const frontendBase = process.env.FRONTEND_URL || 'https://dwms-frontend.netlify.app';
-    const inviteLink = userDoc?.invitationCode
-      ? `${frontendBase}/pages/register-customer.html?ref=${userDoc.invitationCode}`
-      : null;
+    let userDoc = await User.findById(userId);
+    if (!userDoc.invitationCode) {
+      userDoc.invitationCode = require('crypto').randomUUID();
+      await userDoc.save();
+    }
+    const frontendBase = process.env.FRONTEND_URL || 'https://dwms-money.netlify.app';
+    const inviteLink = `${frontendBase}/pages/register-customer.html?ref=${userDoc.invitationCode}`;
 
     res.json({
       success: true,
@@ -104,10 +106,27 @@ const getTransactionHistory = async (req, res) => {
 const getInvitationCode = async (req, res) => {
   try {
     const User = require('../models/User');
-    const user = await User.findById(req.user._id).lean();
-    const frontendBase = process.env.FRONTEND_URL || 'https://dwms-frontend.netlify.app';
+    let user = await User.findById(req.user._id);
+
+    // Auto-generate invitationCode for existing users who don't have one
+    if (!user.invitationCode) {
+      const { v4: uuidv4 } = require('crypto');
+      // Use crypto.randomUUID if available, else fallback
+      const code = typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : require('crypto').randomUUID();
+      user.invitationCode = code;
+      await user.save();
+    }
+
+    const frontendBase = process.env.FRONTEND_URL || 'https://dwms-money.netlify.app';
     const inviteLink = `${frontendBase}/pages/register-customer.html?ref=${user.invitationCode}`;
-    res.json({ success: true, invitationCode: user.invitationCode, inviteLink });
+
+    res.json({
+      success: true,
+      invitationCode: user.invitationCode,
+      inviteLink
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
