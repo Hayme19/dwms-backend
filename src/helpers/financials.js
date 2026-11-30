@@ -25,30 +25,14 @@ const WithdrawalLock  = require('../models/WithdrawalLock');
 
 // ── Per-customer financials ───────────────────────────────────────────────────
 async function getCustomerFinancials(userId) {
-  // Total Approved Deposit — never decreases
+  // Card 1: Total Approved Deposit — cumulative, never decreases
   const [depRow] = await Deposit.aggregate([
     { $match: { userId, status: 'Approved' } },
     { $group: { _id: null, total: { $sum: '$amount' } } }
   ]);
   const totalApprovedDeposit = depRow?.total || 0;
 
-  // Direct deposit allowance (20%) — ACTIVE entries only
-  const [dirRow] = await AllowanceLedger.aggregate([
-    { $match: { customerId: userId, type: 'DIRECT_DEPOSIT', status: 'ACTIVE' } },
-    { $group: { _id: null, total: { $sum: '$allowanceAmount' } } }
-  ]);
-  const directAllowance = dirRow?.total || 0;
-
-  // Invitation allowance (10%) — ACTIVE entries only
-  const [invRow] = await AllowanceLedger.aggregate([
-    { $match: { customerId: userId, type: 'INVITATION', status: 'ACTIVE' } },
-    { $group: { _id: null, total: { $sum: '$allowanceAmount' } } }
-  ]);
-  const invitationAllowance = invRow?.total || 0;
-
-  const totalAllowance = directAllowance + invitationAllowance;
-
-  // Completed withdrawals
+  // Card 2: Total Completed Withdraw
   const [compRow] = await Withdrawal.aggregate([
     { $match: { userId, status: 'Completed' } },
     { $group: { _id: null, total: { $sum: '$amount' } } }
@@ -62,14 +46,44 @@ async function getCustomerFinancials(userId) {
   ]);
   const reservedAmount = resRow?.total || 0;
 
-  const availableNow = Math.max(0, totalAllowance - reservedAmount - totalCompletedWithdraw);
+  // AllowanceLedger entries (new system — may be empty for old deposits)
+  const [dirRow] = await AllowanceLedger.aggregate([
+    { $match: { customerId: userId, type: 'DIRECT_DEPOSIT', status: 'ACTIVE' } },
+    { $group: { _id: null, total: { $sum: '$allowanceAmount' } } }
+  ]);
+  const directAllowanceLedger = dirRow?.total || 0;
+
+  const [invRow] = await AllowanceLedger.aggregate([
+    { $match: { customerId: userId, type: 'INVITATION', status: 'ACTIVE' } },
+    { $group: { _id: null, total: { $sum: '$allowanceAmount' } } }
+  ]);
+  const invitationAllowance = invRow?.total || 0;
+
+  // ── FALLBACK: if AllowanceLedger is empty, use deposit-based 20% directly ──
+  // This ensures existing customers (approved before ledger was introduced)
+  // still see correct Daily Withdrawal Limit and Available Right Now.
+  const depositBased20 = totalApprovedDeposit * 0.20;
+  const directAllowance = directAllowanceLedger > 0
+    ? directAllowanceLedger
+    : depositBased20;
+
+  const totalAllowance = directAllowance + invitationAllowance;
+
+  // Daily Withdrawal Limit = Total Approved Deposit × 20% (always deposit-based)
+  const dailyWithdrawalLimit = depositBased20;
+
+  // Available Right Now = limit + invitation - reserved - completed
+  const availableNow = Math.max(
+    0,
+    dailyWithdrawalLimit + invitationAllowance - reservedAmount - totalCompletedWithdraw
+  );
 
   return {
     totalApprovedDeposit,
     directAllowance,
     invitationAllowance,
     totalAllowance,
-    dailyWithdrawalLimit: totalAllowance,  // alias for backward compat
+    dailyWithdrawalLimit,   // always Total Approved × 20%
     reservedAmount,
     totalCompletedWithdraw,
     availableNow
