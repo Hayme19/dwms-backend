@@ -21,6 +21,11 @@ const getCustomerDashboard = async (req, res) => {
       ...recentWit.map(w => ({ ...w.toObject(), txType: 'withdrawal' }))
     ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 8);
 
+    // Most recent withdrawal for lastRequestAt
+    const lastWithdrawal = await Withdrawal.findOne({ userId })
+      .sort({ createdAt: -1 }).limit(1).lean();
+    const lastRequestAt = lastWithdrawal ? lastWithdrawal.createdAt : null;
+
     // Fetch invitation code — auto-generate for existing users who don't have one
     const User   = require('../models/User');
     const crypto = require('crypto');
@@ -54,6 +59,7 @@ const getCustomerDashboard = async (req, res) => {
         hoursRemaining:    cooldown.hoursRemaining,
         minutesRemaining:  cooldown.minutesRemaining,
         secondsRemaining:  cooldown.secondsRemaining,
+        lastRequestAt,
         // ── Pending counts ───────────────────────────────────────────────────
         pendingDeposits,
         pendingWithdrawals,

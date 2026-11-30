@@ -141,4 +141,107 @@ const getAllowancesAdmin = async (req, res) => {
   }
 };
 
-module.exports = { getDashboard, getCustomers, getCustomerTransactions, getAuditLogs, getAllowancesAdmin };
+// ─── POST /api/admin/migrate-allowances ──────────────────────────────────────
+const migrateAllowances = async (req, res) => {
+  try {
+    const AllowanceLedger = require('../models/AllowanceLedger');
+    const User = require('../models/User');
+
+    const approvedDeposits = await Deposit.find({ status: 'Approved' }).lean();
+
+    let created = 0;
+    let skipped = 0;
+    const errors = [];
+
+    for (const deposit of approvedDeposits) {
+      const approvalTimestamp = deposit.reviewedAt || deposit.createdAt;
+      const windowStart = approvalTimestamp;
+      const windowEnd   = new Date(approvalTimestamp.getTime() + 24 * 60 * 60 * 1000);
+
+      // A) DIRECT_DEPOSIT entry (20%) for the deposit owner
+      try {
+        const existingDirect = await AllowanceLedger.findOne({
+          sourceDepositId: deposit._id,
+          type: 'DIRECT_DEPOSIT',
+          customerId: deposit.userId
+        });
+
+        if (existingDirect) {
+          skipped++;
+        } else {
+          await AllowanceLedger.findOneAndUpdate(
+            { sourceDepositId: deposit._id, type: 'DIRECT_DEPOSIT', customerId: deposit.userId },
+            {
+              $setOnInsert: {
+                customerId:              deposit.userId,
+                sourceDepositId:         deposit._id,
+                sourceDepositOwnerId:    deposit.userId,
+                referrerId:              null,
+                type:                    'DIRECT_DEPOSIT',
+                percentage:              20,
+                sourceDepositAmount:     deposit.amount,
+                allowanceAmount:         deposit.amount * 0.20,
+                approvalTimestamp,
+                windowStart,
+                windowEnd,
+                status:                  'ACTIVE',
+                consumedByWithdrawalId:  null
+              }
+            },
+            { upsert: true, new: true }
+          );
+          created++;
+        }
+      } catch (err) {
+        errors.push(`DIRECT_DEPOSIT for deposit ${deposit._id}: ${err.message}`);
+      }
+
+      // B) INVITATION entry (10%) for referrer, if deposit owner was referred
+      try {
+        const depositOwner = await User.findById(deposit.userId).lean();
+        if (depositOwner && depositOwner.referredBy) {
+          const existingInvite = await AllowanceLedger.findOne({
+            sourceDepositId: deposit._id,
+            type: 'INVITATION',
+            customerId: depositOwner.referredBy
+          });
+
+          if (existingInvite) {
+            skipped++;
+          } else {
+            await AllowanceLedger.findOneAndUpdate(
+              { sourceDepositId: deposit._id, type: 'INVITATION', customerId: depositOwner.referredBy },
+              {
+                $setOnInsert: {
+                  customerId:              depositOwner.referredBy,
+                  sourceDepositId:         deposit._id,
+                  sourceDepositOwnerId:    deposit.userId,
+                  referrerId:              depositOwner.referredBy,
+                  type:                    'INVITATION',
+                  percentage:              10,
+                  sourceDepositAmount:     deposit.amount,
+                  allowanceAmount:         deposit.amount * 0.10,
+                  approvalTimestamp,
+                  windowStart,
+                  windowEnd,
+                  status:                  'ACTIVE',
+                  consumedByWithdrawalId:  null
+                }
+              },
+              { upsert: true, new: true }
+            );
+            created++;
+          }
+        }
+      } catch (err) {
+        errors.push(`INVITATION for deposit ${deposit._id}: ${err.message}`);
+      }
+    }
+
+    res.json({ success: true, summary: { created, skipped, errors } });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+module.exports = { getDashboard, getCustomers, getCustomerTransactions, getAuditLogs, getAllowancesAdmin, migrateAllowances };
