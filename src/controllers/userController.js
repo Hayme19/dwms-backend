@@ -1,19 +1,58 @@
-const Deposit         = require('../models/Deposit');
-const Withdrawal      = require('../models/Withdrawal');
-const AllowanceLedger = require('../models/AllowanceLedger');
-const { getCustomerFinancials, getWithdrawalCooldown, getWithdrawalLockStatus } = require('../helpers/financials');
+const Deposit        = require('../models/Deposit');
+const Withdrawal     = require('../models/Withdrawal');
+const WithdrawalLock = require('../models/WithdrawalLock');
+
+// ── Reuse same helpers as withdrawalController ────────────────────────────────
+async function getLockStatus(userId) {
+  const lock = await WithdrawalLock.findOne({ userId }).lean();
+  const now  = new Date();
+  if (!lock || !lock.lockUntil || new Date(lock.lockUntil) <= now) {
+    return { canWithdraw: true, lockedAt: lock?.lockedAt||null,
+      lockUntil: lock?.lockUntil||null, nextEligibleAt: null,
+      hoursRemaining: 0, minutesRemaining: 0, secondsRemaining: 0 };
+  }
+  const msLeft = new Date(lock.lockUntil) - now;
+  return {
+    canWithdraw:      false,
+    lockedAt:         lock.lockedAt,
+    lockUntil:        lock.lockUntil,
+    nextEligibleAt:   lock.lockUntil,
+    hoursRemaining:   Math.floor(msLeft / (1000*60*60)),
+    minutesRemaining: Math.floor((msLeft % (1000*60*60)) / (1000*60)),
+    secondsRemaining: Math.floor((msLeft % (1000*60)) / 1000)
+  };
+}
+
+async function getFinancials(userId) {
+  const [depRow] = await Deposit.aggregate([
+    { $match: { userId, status: 'Approved' } },
+    { $group: { _id: null, total: { $sum: '$amount' } } }
+  ]);
+  const totalApprovedDeposit = depRow?.total || 0;
+  const [compRow] = await Withdrawal.aggregate([
+    { $match: { userId, status: 'Completed' } },
+    { $group: { _id: null, total: { $sum: '$amount' } } }
+  ]);
+  const totalCompletedWithdraw = compRow?.total || 0;
+  const dailyWithdrawalLimit   = totalApprovedDeposit * 0.20;
+  const availableNow           = Math.max(0, dailyWithdrawalLimit - totalCompletedWithdraw);
+  return { totalApprovedDeposit, totalCompletedWithdraw, dailyWithdrawalLimit, availableNow };
+}
 
 // ─── GET /api/users/dashboard ─────────────────────────────────────────────────
 const getCustomerDashboard = async (req, res) => {
   try {
     const userId = req.user._id;
 
-    const fin      = await getCustomerFinancials(userId);
-    const cooldown = await getWithdrawalLockStatus(userId);
+    const [fin, lock] = await Promise.all([
+      getFinancials(userId),
+      getLockStatus(userId)
+    ]);
 
     const pendingDeposits    = await Deposit.countDocuments({ userId, status: 'Pending' });
     const pendingWithdrawals = await Withdrawal.countDocuments({ userId, status: 'Pending' });
 
+    // Recent transactions
     const recentDep = await Deposit.find({ userId }).sort({ createdAt: -1 }).limit(4);
     const recentWit = await Withdrawal.find({ userId }).sort({ createdAt: -1 }).limit(4);
     const recentTransactions = [
@@ -21,12 +60,11 @@ const getCustomerDashboard = async (req, res) => {
       ...recentWit.map(w => ({ ...w.toObject(), txType: 'withdrawal' }))
     ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 8);
 
-    // Most recent withdrawal for lastRequestAt
-    const lastWithdrawal = await Withdrawal.findOne({ userId })
-      .sort({ createdAt: -1 }).limit(1).lean();
-    const lastRequestAt = lastWithdrawal ? lastWithdrawal.createdAt : null;
+    // Last withdrawal request time
+    const lastWit       = await Withdrawal.findOne({ userId }).sort({ createdAt: -1 }).lean();
+    const lastRequestAt = lastWit?.createdAt || null;
 
-    // Fetch invitation code — auto-generate for existing users who don't have one
+    // Invitation code — auto-generate if missing
     const User   = require('../models/User');
     const crypto = require('crypto');
     let userDoc  = await User.findById(userId);
@@ -34,39 +72,34 @@ const getCustomerDashboard = async (req, res) => {
       userDoc.invitationCode = crypto.randomUUID();
       await userDoc.save();
     }
-    const frontendBase = process.env.FRONTEND_URL || 'https://dwms-money.netlify.app';
+    const frontendBase = process.env.FRONTEND_URL || 'https://dwms-money.vercel.app';
     const inviteLink   = `${frontendBase}/pages/register-customer.html?ref=${userDoc.invitationCode}`;
 
     res.json({
       success: true,
       summary: {
-        // ── 4 original dashboard cards ──────────────────────────────────────
+        // 4 financial cards
         totalApprovedDeposit:   fin.totalApprovedDeposit,
         totalCompletedWithdraw: fin.totalCompletedWithdraw,
         dailyWithdrawalLimit:   fin.dailyWithdrawalLimit,
         availableNow:           fin.availableNow,
-        reservedAmount:         fin.reservedAmount,
-        // ── New allowance breakdown ──────────────────────────────────────────
-        directAllowance:        fin.directAllowance,
-        invitationAllowance:    fin.invitationAllowance,
-        totalAllowance:         fin.totalAllowance,
-        // ── Withdrawal lock ──────────────────────────────────────────────────
-        canWithdraw:       cooldown.canWithdraw,
-        lockedAt:          cooldown.lockedAt,
-        lockUntil:         cooldown.lockUntil,
-        lastCompletedAt:   cooldown.lockedAt,  // backward compat
-        nextEligibleAt:    cooldown.nextEligibleAt,
-        hoursRemaining:    cooldown.hoursRemaining,
-        minutesRemaining:  cooldown.minutesRemaining,
-        secondsRemaining:  cooldown.secondsRemaining,
+        reservedAmount:         0,
+        // 24-hour lock (time-based, DB-stored)
+        canWithdraw:       lock.canWithdraw,
+        lockedAt:          lock.lockedAt,
+        lockUntil:         lock.lockUntil,
+        nextEligibleAt:    lock.nextEligibleAt,
+        hoursRemaining:    lock.hoursRemaining,
+        minutesRemaining:  lock.minutesRemaining,
+        secondsRemaining:  lock.secondsRemaining,
         lastRequestAt,
-        // ── Pending counts ───────────────────────────────────────────────────
+        // pending counts
         pendingDeposits,
         pendingWithdrawals,
-        // ── Invitation ───────────────────────────────────────────────────────
-        invitationCode: userDoc?.invitationCode || null,
+        // invitation
+        invitationCode: userDoc.invitationCode,
         inviteLink,
-        // ── Backward-compat aliases ──────────────────────────────────────────
+        // backward compat aliases
         totalDeposit:   fin.totalApprovedDeposit,
         totalWithdraw:  fin.totalCompletedWithdraw,
         totalApproved:  fin.totalApprovedDeposit,
@@ -86,7 +119,6 @@ const getTransactionHistory = async (req, res) => {
   try {
     const { type, status } = req.query;
     let deposits = [], withdrawals = [];
-
     if (!type || type === 'deposit') {
       const f = { userId: req.user._id };
       if (status) f.status = status;
@@ -97,12 +129,10 @@ const getTransactionHistory = async (req, res) => {
       if (status) f.status = status;
       withdrawals = await Withdrawal.find(f).sort({ createdAt: -1 });
     }
-
     const all = [
       ...deposits.map(d    => ({ ...d.toObject(), txType: 'deposit' })),
       ...withdrawals.map(w => ({ ...w.toObject(), txType: 'withdrawal' }))
     ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-
     res.json({ success: true, transactions: all });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -115,16 +145,12 @@ const getInvitationCode = async (req, res) => {
     const User   = require('../models/User');
     const crypto = require('crypto');
     let user = await User.findById(req.user._id);
-
-    // Auto-generate invitationCode for existing users who don't have one
     if (!user.invitationCode) {
       user.invitationCode = crypto.randomUUID();
       await user.save();
     }
-
-    const frontendBase = process.env.FRONTEND_URL || 'https://dwms-money.netlify.app';
+    const frontendBase = process.env.FRONTEND_URL || 'https://dwms-money.vercel.app';
     const inviteLink   = `${frontendBase}/pages/register-customer.html?ref=${user.invitationCode}`;
-
     res.json({ success: true, invitationCode: user.invitationCode, inviteLink });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -134,9 +160,14 @@ const getInvitationCode = async (req, res) => {
 // ─── GET /api/users/allowances ────────────────────────────────────────────────
 const getAllowances = async (req, res) => {
   try {
-    const entries = await AllowanceLedger.find({ customerId: req.user._id })
-      .sort({ createdAt: -1 }).lean();
-    res.json({ success: true, allowances: entries });
+    // AllowanceLedger may not exist — return empty array gracefully
+    let allowances = [];
+    try {
+      const AllowanceLedger = require('../models/AllowanceLedger');
+      allowances = await AllowanceLedger.find({ customerId: req.user._id })
+        .sort({ createdAt: -1 }).lean();
+    } catch (e) { /* model not found — ignore */ }
+    res.json({ success: true, allowances });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
