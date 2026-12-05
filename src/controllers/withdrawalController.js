@@ -151,8 +151,10 @@ const createWithdrawal = async (req, res) => {
       });
 
     // ── CREATE withdrawal record ──────────────────────────────────────────────
+    const userId = req.user._id;  // define userId here
+
     const withdrawal = await Withdrawal.create({
-      userId:           req.user._id,
+      userId:           userId,
       amount:           requestedAmount,
       paymentMethod:    'CBE',
       bankName:         'Commercial Bank of Ethiopia (CBE)',
